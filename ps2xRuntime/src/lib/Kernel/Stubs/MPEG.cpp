@@ -1,3 +1,4 @@
+#include <array>
 #include "Common.h"
 #include "MPEG.h"
 #include "runtime/ee_scheduler.h"
@@ -486,6 +487,10 @@ namespace ps2_stubs
 
         struct MpegPlaybackState
         {
+            // Video ES bytes handed to the game's stream callbacks, and toIPU bytes consumed on
+            // the IPU's behalf. Consumption may never exceed delivery (see consumePendingToIpuForHle).
+            uint64_t videoBytesDelivered = 0u;
+            uint64_t toIpuBytesConsumed = 0u;
             uint32_t picturesServed = 0u;
             uint32_t width = 320u;
             uint32_t height = 240u;
@@ -1630,6 +1635,14 @@ namespace ps2_stubs
                 return;
             }
 
+            {
+                std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
+                for (const MpegStreamCallbackEvent &event : events)
+                {
+                    if (event.streamType == kMpegStrM2V && !event.callbacks.empty())
+                        getPlaybackState(event.mpegAddr).videoBytesDelivered += event.len;
+                }
+            }
             for (const MpegStreamCallbackEvent &event : events)
             {
                 for (const MpegRegisteredCallback &callback : event.callbacks)
@@ -2280,7 +2293,103 @@ namespace ps2_stubs
         setReturnU32(ctx, getPlaybackState(mpegAddr).decodeMode);
     }
 
+    namespace
+    {
+        // The HLE decodes the bitstream it receives from sceMpegDemuxPssRing, so the IPU never
+        // pulls the toIPU (channel 4) transfers the game queues. Consume them here, as the IPU
+        // would, so MADR advances and the channel completes.
+        // Consumption is capped at the video bytes the game has been given: when its ring is
+        // full the toIPU chain is a closed loop of REF tags, and draining it freely laps the ring,
+        // which the game's MADR-based accounting reads as zero progress.
+        size_t consumePendingToIpuForHle(PS2Runtime *runtime, uint32_t mpegAddr)
+        {
+            if (!runtime)
+                return 0u;
+            uint64_t budgetQw = 0u;
+            {
+                std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
+                const MpegPlaybackState &playback = getPlaybackState(mpegAddr);
+                if (playback.videoBytesDelivered > playback.toIpuBytesConsumed)
+                    budgetQw = (playback.videoBytesDelivered - playback.toIpuBytesConsumed) / 16u;
+            }
+            static std::array<uint8_t, 16u * 1024u> s_sink{};
+            size_t total = 0u;
+            while (total < budgetQw)
+            {
+                const size_t want = static_cast<size_t>(std::min<uint64_t>(budgetQw - total, s_sink.size() / 16u));
+                const size_t moved = runtime->memory().pullToIpu(s_sink.data(), want);
+                if (moved == 0u)
+                    break;
+                total += moved;
+            }
+            if (total != 0u)
+            {
+                std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
+                getPlaybackState(mpegAddr).toIpuBytesConsumed += static_cast<uint64_t>(total) * 16u;
+            }
+            return total;
+        }
+
+        bool findNodataCallback(uint32_t mpegAddr, MpegRegisteredCallback &out)
+        {
+            constexpr uint32_t kSceMpegCbNodata = 1u;
+            std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
+            auto it = g_mpeg_stub_state.callbacksByMpeg.find(mpegAddr);
+            if (it == g_mpeg_stub_state.callbacksByMpeg.end())
+                return false;
+            for (const MpegRegisteredCallback &callback : it->second)
+            {
+                if (!callback.stream && callback.type == kSceMpegCbNodata && callback.func != 0u)
+                {
+                    out = callback;
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    void sceMpegGetPictureCore(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+
+    // libmpeg calls the sceMpegCbNodata callback from inside sceMpegGetPicture whenever the
+    // IPU wants more bitstream. Games feed the IPU from their own ring in that callback and
+    // free ring space according to how far the toIPU DMA got. Without it the ring fills and
+    // never drains; LCS then cannot queue its end-of-stream code and hangs after a movie.
     void sceMpegGetPicture(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t mpegAddr = getRegU32(ctx, 4);
+        consumePendingToIpuForHle(runtime, mpegAddr);
+        MpegRegisteredCallback nodata{};
+        if (runtime && findNodataCallback(mpegAddr, nodata) && runtime->hasFunction(nodata.func))
+        {
+            const uint32_t cbDataAddr = runtime->guestMalloc(kMpegCallbackDataSize, 16u);
+            if (uint8_t *cbData = cbDataAddr ? getMemPtr(rdram, cbDataAddr) : nullptr)
+            {
+                std::memset(cbData, 0, kMpegCallbackDataSize);
+                *reinterpret_cast<uint32_t *>(cbData) = nodata.type;
+            }
+            GuestInvocation invocation{};
+            invocation.kind = GuestInvocationKind::HleCall;
+            invocation.context = *ctx;
+            invocation.context.pc = nodata.func;
+            SET_GPR_U32(&invocation.context, 4, mpegAddr);
+            SET_GPR_U32(&invocation.context, 5, cbDataAddr);
+            SET_GPR_U32(&invocation.context, 6, nodata.data);
+            SET_GPR_U32(&invocation.context, 29, runtime->eeScheduler().invocationStackTop());
+            SET_GPR_U32(&invocation.context, 31, 0u);
+            invocation.onComplete = [rdram, runtime, cbDataAddr, mpegAddr](const R5900Context &, R5900Context &parent)
+            {
+                if (cbDataAddr != 0u)
+                    runtime->guestFree(cbDataAddr);
+                consumePendingToIpuForHle(runtime, mpegAddr);
+                sceMpegGetPictureCore(rdram, &parent, runtime);
+            };
+            runtime->eeScheduler().invokeCurrent(std::move(invocation));
+        }
+        sceMpegGetPictureCore(rdram, ctx, runtime);
+    }
+
+    void sceMpegGetPictureCore(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         const uint32_t mpegAddr = getRegU32(ctx, 4);
         const uint32_t imageAddr = getRegU32(ctx, 5);
@@ -2318,7 +2427,7 @@ namespace ps2_stubs
                         {
                             return;
                         }
-                        sceMpegGetPicture(rdram, &resumeContext, runtime);
+                        sceMpegGetPictureCore(rdram, &resumeContext, runtime);
                     });
             }
 
@@ -2354,7 +2463,7 @@ namespace ps2_stubs
                             {
                                 return;
                             }
-                            sceMpegGetPicture(rdram, &resumeContext, runtime);
+                            sceMpegGetPictureCore(rdram, &resumeContext, runtime);
                         });
                 }
 
