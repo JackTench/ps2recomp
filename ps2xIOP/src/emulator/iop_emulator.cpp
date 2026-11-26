@@ -928,6 +928,37 @@ namespace ps2x::iop::detail
         return -1;
     }
 
+    int32_t IopEmulator::findModuleByName(std::string_view name) const
+    {
+        // Match the way games name modules: case-insensitive, without path or ".irx".
+        auto normalize = [](std::string_view value)
+        {
+            const size_t slash = value.find_last_of("/\\:");
+            if (slash != std::string_view::npos)
+                value.remove_prefix(slash + 1u);
+            std::string out;
+            out.reserve(value.size());
+            for (char c : value)
+                out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+            const size_t semicolon = out.find(';'); // ISO9660 version suffix, e.g. ";1"
+            if (semicolon != std::string::npos)
+                out.resize(semicolon);
+            if (out.size() > 4u && out.compare(out.size() - 4u, 4u, ".irx") == 0)
+                out.resize(out.size() - 4u);
+            return out;
+        };
+
+        const std::string wanted = normalize(name);
+        if (wanted.empty())
+            return -1;
+        for (const auto &[id, module] : m_impl->modules)
+        {
+            if (normalize(module.name) == wanted || normalize(m_impl->exportedLibraryName(module)) == wanted)
+                return id;
+        }
+        return -1;
+    }
+
     void IopEmulator::runEeCycles(uint64_t eeCycles) noexcept
     {
         const uint64_t total = m_impl->eeCycleCarry + eeCycles;

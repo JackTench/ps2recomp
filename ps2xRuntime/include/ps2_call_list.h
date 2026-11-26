@@ -558,6 +558,7 @@
     X(sceSifResetIop)                         \
     X(sceSifRpcLoop)                          \
     X(sceSifSearchModuleByAddress)            \
+    X(sceSifSearchModuleByName)               \
     X(sceSifSetCmdBuffer)                     \
     X(sceSifSetDChain)                        \
     X(sceSifSetDma)                           \

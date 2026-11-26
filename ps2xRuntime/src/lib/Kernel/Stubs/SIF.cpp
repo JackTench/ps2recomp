@@ -605,6 +605,16 @@ namespace ps2_stubs
         setReturnS32(ctx, moduleId > 0 ? moduleId : kUnknownModule);
     }
 
+    void sceSifSearchModuleByName(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        // Same LOADFILE dependency as the by-address search; answer from the IOP's module table.
+        constexpr int32_t kUnknownModule = -202; // KE_UNKNOWN_MODULE
+        const std::string name = readPs2CStringBounded(rdram, runtime, getRegU32(ctx, 4), 256);
+        const int32_t moduleId = runtime ? runtime->findIopModuleByName(name) : -1;
+        RUNTIME_LOG("[sceSifSearchModuleByName] name=\"" << name << "\" -> " << (moduleId > 0 ? moduleId : kUnknownModule));
+        setReturnS32(ctx, moduleId > 0 ? moduleId : kUnknownModule);
+    }
+
     void sceSifSetCmdBuffer(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         const uint32_t newBuffer = getRegU32(ctx, 4);

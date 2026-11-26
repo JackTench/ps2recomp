@@ -28,6 +28,7 @@ namespace ps2x::iop
         [[nodiscard]] bool stopModule(int32_t moduleId, int32_t *result = nullptr);
         // Returns the id of the physical IRX whose image contains the IOP address, or -1.
         [[nodiscard]] int32_t findModuleByAddress(uint32_t iopAddress) const noexcept;
+        [[nodiscard]] int32_t findModuleByName(std::string_view name) const;
         void runEeCycles(uint64_t eeCycles) noexcept;
 
         [[nodiscard]] RpcAbi selectRpcAbi(const RpcAbiRequest &request) const;

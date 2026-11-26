@@ -169,6 +169,11 @@ namespace ps2x::iop
         return m_impl->emulator.findModuleByAddress(iopAddress);
     }
 
+    int32_t IopSubsystem::findModuleByName(std::string_view name) const
+    {
+        return m_impl->emulator.findModuleByName(name);
+    }
+
     void IopSubsystem::runEeCycles(uint64_t eeCycles) noexcept
     {
         m_impl->emulator.runEeCycles(eeCycles);
