@@ -439,8 +439,24 @@ target_sources(ps2_runtime PRIVATE
     ${KERNEL_SRC_FILES}
 )
 
+# Generated game code lives in src/runner by default. Point PS2X_RUNNER_SOURCE_DIR at a
+# ps2_recomp output folder to build from there instead and keep this tree free of it.
+set(PS2X_RUNNER_SOURCE_DIR "" CACHE PATH "Folder holding the generated runner .cpp/.h files (default: src/runner)")
+if(PS2X_RUNNER_SOURCE_DIR)
+    get_filename_component(PS2X_RUNNER_GENERATED_DIR "${PS2X_RUNNER_SOURCE_DIR}" ABSOLUTE)
+    if(NOT EXISTS "${PS2X_RUNNER_GENERATED_DIR}/register_functions.cpp")
+        # Not fatal: ps2_recomp itself is built from this tree before it can generate the code.
+        message(WARNING "PS2X_RUNNER_SOURCE_DIR (${PS2X_RUNNER_GENERATED_DIR}) has no register_functions.cpp yet; "
+                        "run ps2_recomp, then re-run CMake before building ps2EntryRunner")
+    endif()
+    set(PS2X_RUNNER_GENERATED_HEADER_DIR "${PS2X_RUNNER_GENERATED_DIR}")
+else()
+    set(PS2X_RUNNER_GENERATED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/runner")
+    set(PS2X_RUNNER_GENERATED_HEADER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include")
+endif()
+
 file(GLOB RUNNER_SRC_FILES CONFIGURE_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/*.cpp"
+    "${PS2X_RUNNER_GENERATED_DIR}/*.cpp"
 )
 
 set(RUNNER_MAIN_CPP "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/main.cpp")
@@ -464,6 +480,10 @@ else()
     )
 endif()
 
+if(PS2X_RUNNER_SOURCE_DIR)
+    target_include_directories(ps2EntryRunner BEFORE PRIVATE "${PS2X_RUNNER_GENERATED_DIR}")
+endif()
+
 if(PS2X_ENABLE_RUNNER_UNITY_BUILD)
     set_target_properties(ps2EntryRunner PROPERTIES
         UNITY_BUILD ON
@@ -478,8 +498,8 @@ if(PS2X_ENABLE_RUNNER_PCH)
     )
 
     foreach(PS2X_RUNNER_GENERATED_HEADER IN ITEMS
-        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_recompiled_functions.h"
-        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_recompiled_stubs.h")
+        "${PS2X_RUNNER_GENERATED_HEADER_DIR}/ps2_recompiled_functions.h"
+        "${PS2X_RUNNER_GENERATED_HEADER_DIR}/ps2_recompiled_stubs.h")
         if(EXISTS "${PS2X_RUNNER_GENERATED_HEADER}")
             list(APPEND PS2X_RUNNER_PCH_HEADERS "${PS2X_RUNNER_GENERATED_HEADER}")
         endif()
