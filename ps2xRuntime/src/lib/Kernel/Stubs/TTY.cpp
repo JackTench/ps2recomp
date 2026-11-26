@@ -1,3 +1,4 @@
+#include <cstdio>
 #include "Common.h"
 #include "TTY.h"
 #include "ps2_log.h"
@@ -39,21 +40,42 @@ namespace ps2_stubs
 
     void sceTtyHandler(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        TODO_NAMED("sceTtyHandler", rdram, ctx, runtime);
+        (void)rdram;
+        (void)runtime;
+        setReturnS32(ctx, 0);
     }
 
     void sceTtyInit(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        TODO_NAMED("sceTtyInit", rdram, ctx, runtime);
+        // Debug TTY device registration: nothing to set up on the host.
+        (void)rdram;
+        (void)runtime;
+        setReturnS32(ctx, 1);
     }
 
     void sceTtyRead(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        TODO_NAMED("sceTtyRead", rdram, ctx, runtime);
+        // No debug console input on the host.
+        (void)rdram;
+        (void)runtime;
+        setReturnS32(ctx, 0);
     }
 
     void sceTtyWrite(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        TODO_NAMED("sceTtyWrite", rdram, ctx, runtime);
+        // a0 = file, a1 = buffer, a2 = size. Forward debug output to stdout.
+        (void)runtime;
+        const uint32_t bufAddr = getRegU32(ctx, 5);
+        const int32_t size = static_cast<int32_t>(getRegU32(ctx, 6));
+        if (size > 0)
+        {
+            const uint32_t len = static_cast<uint32_t>(size > 4096 ? 4096 : size);
+            if (const uint8_t *buf = getMemPtr(rdram, bufAddr))
+            {
+                std::fwrite(buf, 1, len, stdout);
+                std::fflush(stdout);
+            }
+        }
+        setReturnS32(ctx, size > 0 ? size : 0);
     }
 }
