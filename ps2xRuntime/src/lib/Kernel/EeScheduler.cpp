@@ -321,7 +321,14 @@ void EeScheduler::run()
         }
 
         processPendingEvents();
-        if (m_rescheduleRequested && m_currentThreadId != 0)
+        // An EE interrupt handler runs to completion with interrupts masked; a thread
+        // switch requested meanwhile (time slice, iWakeupThread, iSignalSema) takes effect
+        // after it returns. Preempting mid-handler let another thread start a queued
+        // handler (e.g. a DMAC end handler) before this one finished its bookkeeping.
+        const GuestThread *runningNow = currentThread();
+        const bool handlerInFlight = runningNow != nullptr && !runningNow->invocations.empty() &&
+                                     runningNow->invocations.back().kind == GuestInvocationKind::Interrupt;
+        if (m_rescheduleRequested && m_currentThreadId != 0 && !handlerInFlight)
         {
             GuestThread *preempted = currentThread();
             assert(preempted != nullptr);
