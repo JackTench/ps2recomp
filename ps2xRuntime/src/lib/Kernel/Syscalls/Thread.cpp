@@ -181,9 +181,18 @@ namespace ps2_syscalls
         setReturnS32(ctx, KE_OK);
     }
 
-    void InitThread(uint8_t *, R5900Context *ctx, PS2Runtime *)
+    void InitThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        // libkernel's InitThread ends with ChangeThreadPriority(GetThreadId(), 1): the
+        // caller drops from the boot priority 0 to 1, so it shares RotateThreadReadyQueue(1)
+        // with the game's priority-1 workers. Left at 0 it starves them (LCS's movie
+        // decoder never ran). Its topThread helper is not needed: the runtime services
+        // the interrupt-side thread calls it exists for directly.
+        EeScheduler &ee = scheduler(rdram, ctx, runtime);
+        int oldPriority = 0;
+        (void)ee.changePriority(ee.currentThreadId(), 1, false, oldPriority);
         setReturnS32(ctx, EeScheduler::kMainThreadId);
+        ee.transferIfRequested(false);
     }
 
     void CreateThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
