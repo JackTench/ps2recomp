@@ -800,6 +800,12 @@ int EeScheduler::rotateReadyQueue(int priority, bool interruptSafe)
         }
     }
     (void)interruptSafe;
+    // A kernel call plus ready-queue switch costs the EE a few microseconds. Charge it,
+    // or threads that idle by yielding to each other (LCS's movie player, decoder and
+    // idle thread all spin on RotateThreadReadyQueue(1)) burn host time while emulated
+    // time - and with it every cycle-scheduled VBlank - barely advances.
+    constexpr uint32_t kRotateReadyQueueCycles = 2048u;
+    advanceGuestCycles(kRotateReadyQueueCycles);
     publishSnapshot();
     return KE_OK;
 }
