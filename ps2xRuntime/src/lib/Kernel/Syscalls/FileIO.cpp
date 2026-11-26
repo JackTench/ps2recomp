@@ -1,5 +1,10 @@
 #include "Common.h"
 #include "FileIO.h"
+#include <cstring>
+#include <algorithm>
+#include <mutex>
+#include <unordered_map>
+#include <filesystem>
 
 namespace ps2_syscalls
 {
@@ -412,5 +417,122 @@ namespace ps2_syscalls
             RUNTIME_LOG("fioRemove: Removed file '" << hostPath.string() << "'");
             setReturnS32(ctx, 0); // Success
         }
+    }
+
+    // Directory listing (sceDopen/sceDread/sceDclose). The SDK versions talk to the
+    // IOP FILEIO server, which the BIOS-free runtime never binds, so list the host
+    // directory the guest path resolves to instead.
+    namespace
+    {
+        struct GuestDirEntry
+        {
+            std::string name;
+            bool directory = false;
+            uint64_t size = 0;
+        };
+        struct GuestDirHandle
+        {
+            std::vector<GuestDirEntry> entries;
+            size_t next = 0;
+        };
+        constexpr int32_t kDirHandleBase = 64; // keep clear of VFS file descriptors
+        constexpr uint32_t kSceDirentNameOffset = 64u; // after struct sce_stat
+        constexpr uint32_t kSceDirentNameSize = 256u;
+        constexpr uint32_t kSceDirentSize = kSceDirentNameOffset + kSceDirentNameSize + 4u;
+        std::mutex g_dirMutex;
+        std::unordered_map<int32_t, GuestDirHandle> g_dirHandles;
+        int32_t g_nextDirHandle = kDirHandleBase;
+    }
+
+    void fioDopen(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t pathAddr = getRegU32(ctx, 4);
+        const char *ps2Path = reinterpret_cast<const char *>(getConstMemPtr(rdram, pathAddr));
+        if (!ps2Path || !runtime)
+        {
+            setReturnS32(ctx, -1);
+            return;
+        }
+
+        std::filesystem::path hostPath;
+        std::error_code ec;
+        if (!runtime->vfs().resolveHostPath(ps2Path, currentVfsMounts(), hostPath) ||
+            !std::filesystem::is_directory(hostPath, ec))
+        {
+            RUNTIME_LOG("fioDopen: '" << ps2Path << "' -> not a directory");
+            setReturnS32(ctx, -1);
+            return;
+        }
+
+        GuestDirHandle handle;
+        for (const auto &item : std::filesystem::directory_iterator(hostPath, ec))
+        {
+            GuestDirEntry entry;
+            entry.name = item.path().filename().string();
+            entry.directory = item.is_directory(ec);
+            entry.size = entry.directory ? 0u : static_cast<uint64_t>(item.file_size(ec));
+            handle.entries.push_back(std::move(entry));
+        }
+        std::sort(handle.entries.begin(), handle.entries.end(),
+                  [](const GuestDirEntry &a, const GuestDirEntry &b) { return a.name < b.name; });
+
+        int32_t id = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_dirMutex);
+            id = g_nextDirHandle++;
+            g_dirHandles[id] = std::move(handle);
+        }
+        RUNTIME_LOG("fioDopen: '" << ps2Path << "' -> " << hostPath.string() << " handle=" << id);
+        setReturnS32(ctx, id);
+    }
+
+    void fioDread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        (void)runtime;
+        const int32_t id = static_cast<int32_t>(getRegU32(ctx, 4));
+        const uint32_t direntAddr = getRegU32(ctx, 5);
+        uint8_t *dirent = getMemPtr(rdram, direntAddr);
+        if (!dirent)
+        {
+            setReturnS32(ctx, -1);
+            return;
+        }
+
+        GuestDirEntry entry;
+        {
+            std::lock_guard<std::mutex> lock(g_dirMutex);
+            auto it = g_dirHandles.find(id);
+            if (it == g_dirHandles.end())
+            {
+                setReturnS32(ctx, -1);
+                return;
+            }
+            if (it->second.next >= it->second.entries.size())
+            {
+                setReturnS32(ctx, 0); // end of listing
+                return;
+            }
+            entry = it->second.entries[it->second.next++];
+        }
+
+        std::memset(dirent, 0, kSceDirentSize);
+        io_stat_t guest{};
+        guest.mode = (entry.directory ? kFioSoIfDir : kFioSoIfReg) | kFioSoIROth | kFioSoIXOth;
+        guest.size = static_cast<uint32_t>(entry.size & 0xFFFFFFFFu);
+        guest.hisize = static_cast<uint32_t>(entry.size >> 32u);
+        std::memcpy(dirent, &guest, sizeof(guest));
+        const size_t nameLen = std::min<size_t>(entry.name.size(), kSceDirentNameSize - 1u);
+        std::memcpy(dirent + kSceDirentNameOffset, entry.name.data(), nameLen);
+        ps2TraceGuestRangeWrite(rdram, direntAddr, kSceDirentSize, "fioDread", ctx);
+        setReturnS32(ctx, static_cast<int32_t>(nameLen > 0 ? nameLen : 1));
+    }
+
+    void fioDclose(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        (void)rdram;
+        (void)runtime;
+        const int32_t id = static_cast<int32_t>(getRegU32(ctx, 4));
+        std::lock_guard<std::mutex> lock(g_dirMutex);
+        setReturnS32(ctx, g_dirHandles.erase(id) ? 0 : -1);
     }
 }

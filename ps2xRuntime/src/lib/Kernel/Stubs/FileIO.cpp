@@ -10,22 +10,34 @@ namespace ps2_stubs
 
     void sceFsIntrSigSema(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        TODO_NAMED("sceFsIntrSigSema", rdram, ctx, runtime);
+        // Host file I/O runs synchronously, so the fileio lock is a no-op.
+        (void)rdram;
+        (void)runtime;
+        setReturnS32(ctx, 0);
     }
 
     void sceFsSemExit(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        TODO_NAMED("sceFsSemExit", rdram, ctx, runtime);
+        // Host file I/O runs synchronously, so the fileio lock is a no-op.
+        (void)rdram;
+        (void)runtime;
+        setReturnS32(ctx, 0);
     }
 
     void sceFsSemInit(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        TODO_NAMED("sceFsSemInit", rdram, ctx, runtime);
+        // Host file I/O runs synchronously, so the fileio lock is a no-op.
+        (void)rdram;
+        (void)runtime;
+        setReturnS32(ctx, 0);
     }
 
     void sceFsSigSema(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        TODO_NAMED("sceFsSigSema", rdram, ctx, runtime);
+        // Host file I/O runs synchronously, so the fileio lock is a no-op.
+        (void)rdram;
+        (void)runtime;
+        setReturnS32(ctx, 0);
     }
 
     void close(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -63,6 +75,21 @@ namespace ps2_stubs
     void sceClose(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         ps2_syscalls::fioClose(rdram, ctx, runtime);
+    }
+
+    void sceDclose(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        ps2_syscalls::fioDclose(rdram, ctx, runtime);
+    }
+
+    void sceDopen(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        ps2_syscalls::fioDopen(rdram, ctx, runtime);
+    }
+
+    void sceDread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        ps2_syscalls::fioDread(rdram, ctx, runtime);
     }
 
     void sceFsInit(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)

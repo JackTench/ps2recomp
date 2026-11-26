@@ -95,6 +95,9 @@
                                \
     X(fioOpen)                 \
     X(fioClose)                \
+    X(fioDclose)               \
+    X(fioDopen)                \
+    X(fioDread)                \
     X(fioRead)                 \
     X(fioWrite)                \
     X(fioLseek)                \
@@ -326,6 +329,9 @@
     X(sceCdSyncS)                             \
     X(sceCdTrayReq)                           \
     X(sceClose)                               \
+    X(sceDclose)                              \
+    X(sceDopen)                               \
+    X(sceDread)                               \
     X(sceDeci2Close)                          \
     X(sceDeci2ExLock)                         \
     X(sceDeci2ExRecv)                         \
