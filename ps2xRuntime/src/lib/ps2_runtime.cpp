@@ -584,6 +584,8 @@ PS2Runtime::PS2Runtime()
     m_guestHeapConfigured = false;
     m_asyncCallbackStackFloor = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
     m_asyncCallbackStackTop = PS2_RAM_SIZE;
+    m_kernelCallbackStackTop = kKernelCallbackStackEnd;
+    m_kernelCallbackStacksExhausted = false;
 }
 
 void PS2Runtime::setDebugUiCallbacks(DebugUiCallback initCallback,
@@ -1068,6 +1070,8 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
         const uint32_t hardLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
         m_asyncCallbackStackFloor = std::min(std::max(hardLimit, suggestedHeapBase), PS2_RAM_SIZE);
         m_asyncCallbackStackTop = PS2_RAM_SIZE;
+        m_kernelCallbackStackTop = kKernelCallbackStackEnd;
+        m_kernelCallbackStacksExhausted = false;
     }
 
     LoadedModule module;
@@ -2089,6 +2093,27 @@ uint32_t PS2Runtime::reserveAsyncCallbackStack(uint32_t size, uint32_t alignment
     }
 
     std::lock_guard<std::mutex> lock(m_asyncCallbackStackMutex);
+    // Prefer EE kernel RAM. The top of user RAM is not free: games such as LCS manage memory themselves up
+    // to the main thread's stack area, and keep allocator metadata right below it, which handler frames on
+    // stacks carved there overwrote.
+    {
+        const uint32_t kernelTop = m_kernelCallbackStackTop & ~(kGuestHeapDefaultAlignment - 1u);
+        if (kernelTop >= kKernelCallbackStackBase + allocSize)
+        {
+            const uint32_t base = (kernelTop - allocSize) & ~(normalizedAlignment - 1u);
+            if (base >= kKernelCallbackStackBase)
+            {
+                m_kernelCallbackStackTop = base;
+                return kernelTop - 0x10u;
+            }
+        }
+        if (!m_kernelCallbackStacksExhausted)
+        {
+            m_kernelCallbackStacksExhausted = true;
+            std::cerr << "[runtime] EE kernel RAM for callback stacks is used up; carving them from the top of "
+                         "user RAM, which the game may also use" << std::endl;
+        }
+    }
     uint32_t top = m_asyncCallbackStackTop;
     if (top > PS2_RAM_SIZE)
     {

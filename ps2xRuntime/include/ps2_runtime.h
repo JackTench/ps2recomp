@@ -512,6 +512,10 @@ private:
     std::unordered_map<uint32_t, uint32_t> m_eeSyscallOverrides;
     std::unordered_set<uint32_t> m_eeSyscallMirrorAddresses;
     mutable std::mutex m_guestHeapMutex;
+    // EE kernel RAM (below 0x80000, where the syscall table mirror also lives) that no game touches: the
+    // real kernel runs interrupt handlers and callbacks on its own stacks there.
+    static constexpr uint32_t kKernelCallbackStackBase = 0x00020000u;
+    static constexpr uint32_t kKernelCallbackStackEnd = 0x00080000u;
     mutable std::mutex m_asyncCallbackStackMutex;
     std::vector<GuestHeapBlock> m_guestHeapBlocks;
     uint32_t m_guestHeapBase = 0x00100000u;
@@ -521,6 +525,9 @@ private:
     bool m_guestHeapConfigured = false;
     uint32_t m_asyncCallbackStackFloor = 0x01F00000u;
     uint32_t m_asyncCallbackStackTop = PS2_RAM_SIZE;
+    // Callback stacks come from EE kernel RAM first (see reserveAsyncCallbackStack).
+    uint32_t m_kernelCallbackStackTop = kKernelCallbackStackEnd;
+    bool m_kernelCallbackStacksExhausted = false;
 
     std::atomic<uint32_t> m_missingFunctionPolicy{static_cast<uint32_t>(MissingFunctionPolicy::ContinueToTarget)};
     std::atomic<uint32_t> m_missingFunctionReports{0};
