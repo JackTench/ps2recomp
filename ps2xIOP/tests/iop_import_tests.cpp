@@ -18,6 +18,7 @@
 #include <cstring>
 #include <ctime>
 #include <iostream>
+#include <optional>
 #include <fstream>
 #include <filesystem>
 #include <string>
@@ -69,8 +70,27 @@ namespace
             return kind == HostPathKind::CdRoot ? root.string() : std::string{};
         }
 
+        uint64_t openHostFile(std::string_view path) override
+        {
+            files.emplace_back(std::string(path));
+            return files.size();
+        }
+
+        bool readHostFile(uint64_t handle, uint64_t offset, void *destination, size_t size, size_t &bytesRead) override
+        {
+            bytesRead = 0u;
+            if (handle == 0u || handle > files.size())
+                return false;
+            std::ifstream file(files[handle - 1u], std::ios::binary);
+            file.seekg(static_cast<std::streamoff>(offset));
+            file.read(static_cast<char *>(destination), static_cast<std::streamsize>(size));
+            bytesRead = static_cast<size_t>(file.gcount());
+            return true;
+        }
+
     private:
         std::filesystem::path root;
+        std::vector<std::string> files;
     };
 
     class RecordingExecutor final : public IopGuestExecutor
@@ -185,7 +205,7 @@ namespace
         IopCpuState cpu{};
         cpu.gpr[4] = clockAddress;
         const std::time_t before = std::time(nullptr);
-        if (!expect(cdvd.dispatchImport(24u, cpu), "cdvdman:24 (sceCdReadClock) was not handled") ||
+        if (!expect(cdvd.dispatchImport(24u, cpu, 0u), "cdvdman:24 (sceCdReadClock) was not handled") ||
             !expect(cpu.gpr[2] == 1u, "sceCdReadClock should succeed"))
             return false;
 
@@ -222,7 +242,7 @@ namespace
         IopCpuState cpu{};
         cpu.gpr[4] = static_cast<uint32_t>(-11); // sceCdSC: return cdvdman interrupt event flag
         cpu.gpr[5] = param;
-        if (!expect(cdvd.dispatchImport(50u, cpu), "cdvdman:50 was not handled") ||
+        if (!expect(cdvd.dispatchImport(50u, cpu, 0u), "cdvdman:50 was not handled") ||
             !expect(static_cast<int32_t>(cpu.gpr[2]) > 0, "sceCdSC(-11) did not return a valid event flag"))
             return false;
         const int eventId = static_cast<int>(cpu.gpr[2]);
@@ -240,7 +260,7 @@ namespace
 
         cpu = {};
         cpu.gpr[4] = 0x12345u;
-        if (!expect(cdvd.dispatchImport(7u, cpu), "sceCdSeek was not handled") ||
+        if (!expect(cdvd.dispatchImport(7u, cpu, 0u), "sceCdSeek was not handled") ||
             !pollEvent(kernel, eventId, 0x29u, eventResult, 0))
             return false;
 
@@ -248,7 +268,7 @@ namespace
         cpu = {};
         cpu.gpr[4] = static_cast<uint32_t>(-2);
         cpu.gpr[5] = param;
-        if (!expect(cdvd.dispatchImport(50u, cpu), "sceCdSC(-2) was not handled") ||
+        if (!expect(cdvd.dispatchImport(50u, cpu, 0u), "sceCdSC(-2) was not handled") ||
             !expect(cpu.gpr[2] == 0x30u, "sceCdSC(-2) did not store the low-byte error"))
             return false;
 
@@ -256,7 +276,7 @@ namespace
         cpu = {};
         cpu.gpr[4] = static_cast<uint32_t>(-1);
         cpu.gpr[5] = param;
-        if (!expect(cdvd.dispatchImport(50u, cpu), "sceCdSC(-1) was not handled") ||
+        if (!expect(cdvd.dispatchImport(50u, cpu, 0u), "sceCdSC(-1) was not handled") ||
             !expect(cpu.gpr[2] == 0u, "sceCdSC(-1) returned the wrong initial stream state") ||
             !expect(memory.read32(param) == 0x30u, "sceCdSC(-1) did not publish the last error"))
             return false;
@@ -264,14 +284,14 @@ namespace
         cpu = {};
         cpu.gpr[4] = 2u;
         cpu.gpr[5] = param;
-        if (!expect(cdvd.dispatchImport(50u, cpu), "sceCdSC(2) was not handled") ||
+        if (!expect(cdvd.dispatchImport(50u, cpu, 0u), "sceCdSC(2) was not handled") ||
             !expect(cpu.gpr[2] == 2u, "sceCdSC(2) did not update the stream state"))
             return false;
 
         cpu = {};
         cpu.gpr[4] = static_cast<uint32_t>(-1);
         cpu.gpr[5] = param;
-        return expect(cdvd.dispatchImport(50u, cpu), "second sceCdSC(-1) was not handled") &&
+        return expect(cdvd.dispatchImport(50u, cpu, 0u), "second sceCdSC(-1) was not handled") &&
                expect(cpu.gpr[2] == 2u, "sceCdSC(-1) did not preserve the stream state");
     }
 
@@ -307,7 +327,7 @@ namespace
         IopCpuState cpu{};
         cpu.gpr[4] = resultAddress;
         cpu.gpr[5] = pathAddress;
-        const bool handled = cdvd.dispatchImport(10u, cpu);
+        const bool handled = cdvd.dispatchImport(10u, cpu, 0u);
         const bool passed =
             expect(handled, "cdvdman:10 was not handled") &&
             expect(cpu.gpr[2] == 1u, "sceCdSearchFile did not find a case-insensitive ISO path") &&
@@ -315,6 +335,81 @@ namespace
             expect(memory.read32(resultAddress + 4u) == 4u, "sceCdSearchFile returned the wrong size") &&
             expect(memory.readString(resultAddress + 8u, 16u) == "OPENING.PSS",
                    "sceCdSearchFile returned the wrong file name");
+
+        std::filesystem::remove_all(root, error);
+        return passed;
+    }
+
+    bool testCdvdReadTakesDriveTime()
+    {
+        // Reads copy their data at once but keep the drive busy: stream drivers (LCS's CDSTREAM.IRX) report a
+        // channel busy only while its read is in flight. Also checks the tray check and the disc LSN lookup.
+        const auto suffix = std::to_string(
+            static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count()));
+        const std::filesystem::path root =
+            std::filesystem::temp_directory_path() / ("ps2x-iop-cdvd-read-" + suffix);
+        const std::filesystem::path dataPath = root / "DATA.BIN";
+        std::error_code error;
+        std::filesystem::create_directories(root, error);
+        if (!expect(!error, "could not create the temporary CD root"))
+            return false;
+        {
+            std::vector<char> data(4u * 2048u, 'x');
+            std::ofstream file(dataPath, std::ios::binary);
+            file.write(data.data(), static_cast<std::streamsize>(data.size()));
+        }
+
+        CdRootHost host(root);
+        IopMemory memory;
+        IopKernel kernel(memory);
+        kernel.reset();
+        IopCdvd cdvd(host, memory, kernel);
+        cdvd.reset();
+
+        constexpr uint32_t resultAddress = 0x2400u;
+        constexpr uint32_t pathAddress = 0x2480u;
+        constexpr uint32_t trayAddress = 0x2500u;
+        constexpr uint32_t bufferAddress = 0x10000u;
+        const char path[] = "cdrom0:\\DATA.BIN;1";
+        (void)memory.writeRam(pathAddress, path, sizeof(path));
+
+        IopCpuState cpu{};
+        cpu.gpr[4] = resultAddress;
+        cpu.gpr[5] = pathAddress;
+        bool passed = expect(cdvd.dispatchImport(10u, cpu, 0u) && cpu.gpr[2] == 1u, "sceCdSearchFile failed");
+        const uint32_t lsn = memory.read32(resultAddress);
+        const std::optional<uint32_t> hostLsn = cdvd.discFileLsn(dataPath);
+        passed = passed && expect(hostLsn && *hostLsn == lsn, "discFileLsn disagrees with sceCdSearchFile");
+
+        memory.write32(trayAddress, 0xFFFFFFFFu);
+        cpu = {};
+        cpu.gpr[4] = 2u; // SCECdTrayCheck
+        cpu.gpr[5] = trayAddress;
+        passed = passed && expect(cdvd.dispatchImport(14u, cpu, 0u), "cdvdman:14 (sceCdTrayReq) was not handled") &&
+                 expect(cpu.gpr[2] == 1u, "sceCdTrayReq failed") &&
+                 expect(memory.read32(trayAddress) == 0u, "sceCdTrayReq reported tray movement");
+
+        const std::vector<uint8_t> zeros(4u * 2048u, 0u);
+        (void)memory.writeRam(bufferAddress, zeros.data(), zeros.size()); // writes mark IOP RAM as owned
+        constexpr uint64_t start = 1000u;
+        cpu = {};
+        cpu.gpr[4] = lsn;
+        cpu.gpr[5] = 4u;
+        cpu.gpr[6] = bufferAddress;
+        passed = passed && expect(cdvd.dispatchImport(6u, cpu, start) && cpu.gpr[2] == 1u, "sceCdRead failed") &&
+                 expect(memory.read8(bufferAddress) == 'x', "sceCdRead did not copy the sector data");
+        const uint64_t ready = cdvd.busyUntilCycle();
+        // 4 sectors at ~5.5 MB/s plus command overhead: several milliseconds, more than a 1 ms EE retry delay.
+        passed = passed && expect(ready > start + kIopClockHz / 1000u, "sceCdRead finished implausibly fast");
+
+        cpu = {};
+        cpu.gpr[4] = 1u; // non-blocking
+        passed = passed && expect(cdvd.dispatchImport(11u, cpu, start + 1u) && cpu.gpr[2] == 1u,
+                                  "sceCdSync(1) did not report the read in flight");
+        cpu = {};
+        cpu.gpr[4] = 1u;
+        passed = passed && expect(cdvd.dispatchImport(11u, cpu, ready) && cpu.gpr[2] == 0u,
+                                  "sceCdSync(1) still busy after the read finished");
 
         std::filesystem::remove_all(root, error);
         return passed;
@@ -873,7 +968,7 @@ namespace
 
 int main()
 {
-    if (!testLoadcoreRebootLibraryMode() || !testCdvdSpecialControl() || !testCdvdReadClock() || !testCdvdSearchFile() ||
+    if (!testLoadcoreRebootLibraryMode() || !testCdvdSpecialControl() || !testCdvdReadClock() || !testCdvdSearchFile() || !testCdvdReadTakesDriveTime() ||
         !testTimrmanPeriodicCallback() || !testSio2MemoryCard() || !testSliceEndDoesNotHandTheCpuToAnEqualPriorityThread() ||
         !testSliceEndInsideCpuSuspendIntrResumesSameThread() || !testSpu2AutoDmaCompletesAtPlaybackRate() ||
         !testDmacmanDrivesSio2Dma() || !testSio2DualShock2() || !testSifGetOtherData() || !testUnalignedLoadPair() ||

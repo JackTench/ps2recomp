@@ -270,12 +270,14 @@ namespace ps2x::iop::detail
             if (iequals(call.library, "sysmem") && sysmem.dispatchImport(call.ordinal, cpu))
                 return ImportDisposition::Handled;
 
-            if (iequals(call.library, "cdvdman") && cdvd.dispatchImport(call.ordinal, cpu))
+            if (iequals(call.library, "cdvdman") && cdvd.dispatchImport(call.ordinal, cpu, totalCycles))
             {
+                if (!kernel.inThread() && callDepth > 0u)
+                    waitOutsideThread(call.library, call.ordinal, cpu);
                 if (const auto callback = cdvd.takeCompletionCallback())
                 {
                     pendingGuestCallbacks.emplace(
-                        totalCycles + kCdvdCompletionCycles,
+                        std::max(totalCycles + kCdvdCompletionCycles, callback->readyCycle),
                         ScheduledGuestCallback{
                             callback->address,
                             callback->gp,
@@ -661,6 +663,14 @@ namespace ps2x::iop::detail
             else if (iequals(library, "thsemap") && ordinal == 8u) // WaitSema
                 ready = [&, id = static_cast<int>(cpu.gpr[4])]()
                 { return kernel.semaphoreReady(id); };
+            else if (iequals(library, "cdvdman") && ordinal == 11u && (cpu.gpr[4] & 1u) == 0u) // sceCdSync(0)
+            {
+                wakeCycle = cdvd.busyUntilCycle();
+                if (wakeCycle <= totalCycles)
+                    return;
+                ready = [&]()
+                { return totalCycles >= wakeCycle; };
+            }
             else if ((iequals(library, "thbase") || iequals(library, "threadman")) && ordinal == 33u) // DelayThread
             {
                 wakeCycle = totalCycles + (static_cast<uint64_t>(cpu.gpr[4]) * kIopClockHz + 999'999ull) / 1'000'000ull;

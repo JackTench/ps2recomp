@@ -24,6 +24,7 @@ namespace ps2x::iop::detail
             uint32_t address = 0u;
             uint32_t gp = 0u;
             uint32_t reason = 0u;
+            uint64_t readyCycle = 0u; // IOP cycle at which the command finishes
         };
 
         IopCdvd(IopHost &host, IopMemory &memory, IopKernel &kernel);
@@ -34,7 +35,9 @@ namespace ps2x::iop::detail
 
         void reset() noexcept;
 
-        [[nodiscard]] bool dispatchImport(uint16_t ordinal, IopCpuState &cpu);
+        [[nodiscard]] bool dispatchImport(uint16_t ordinal, IopCpuState &cpu, uint64_t currentCycle);
+        // IOP cycle at which the drive finishes the commands issued so far.
+        [[nodiscard]] uint64_t busyUntilCycle() const noexcept;
         [[nodiscard]] std::optional<CompletionCallback> takeCompletionCallback() noexcept;
         // LSN of a host file on the virtual disc that cdvdman serves from the CD root folder, or nullopt
         // when the file is not on it or a real disc image is configured (its LSNs come from the image).

@@ -3,6 +3,7 @@
 #include "../core/iop_cpu.h"
 #include "../core/iop_kernel.h"
 #include "../core/iop_memory.h"
+#include "../iop_emulator_const.h"
 #include "ps2x/iop/iop_host.h"
 #include "ps2x/iop/ps2_path.h"
 
@@ -33,6 +34,7 @@ namespace ps2x::iop::detail
         constexpr uint32_t kCdvdReadyComplete = 2u;
         constexpr uint32_t kCdvdStatusPause = 0x0Au;
         constexpr uint32_t kCdvdInitExit = 5u;
+        constexpr uint32_t kCdvdTrayCheck = 2u; // SCECdTrayCheck
         constexpr uint32_t kCdvdCallbackRead = 1u;
         constexpr uint32_t kCdvdCallbackSeek = 4u;
         constexpr uint32_t kCdvdInterruptReadyBits = 0x29u;
@@ -40,6 +42,13 @@ namespace ps2x::iop::detail
         constexpr uint32_t kCdvdStreamTimeout = 5000u;
         constexpr uint32_t kCdvdSyncTimeout = 15000u;
         constexpr uint32_t kCdvdmanVersion = 0x0226u;
+        // Drive timing. Data is copied at once, but the command stays busy for as long as a 4x DVD drive
+        // (~5.5 MB/s) would take, plus a fixed per-command overhead: sceCdSync(0) blocks until then and
+        // sceCdSync(1) reports busy. Drivers depend on reads taking time; LCS's CDSTREAM.IRX reports a
+        // channel busy only while its read is in flight, and the game re-queues a read until it sees busy.
+        constexpr uint64_t kCdvdCommandCycles = kIopClockHz * 25ull / 10'000ull; // 2.5 ms
+        constexpr uint64_t kCdvdBytesPerSecond = 5'540'000ull;
+        constexpr uint32_t kCdvdSyncNonBlocking = 1u;
 
         uint32_t alignSectors(uint64_t bytes)
         {
@@ -199,13 +208,23 @@ namespace ps2x::iop::detail
             interruptEventFlagId = 0;
             virtualIsoBuilt = false;
             virtualIsoValid = false;
+            busyUntil = 0u;
             completionCallback.reset();
             nodes.clear();
             metadataSectors.clear();
             imageHandle = 0u;
         }
 
-        bool dispatchImport(uint16_t ordinal, IopCpuState &cpu)
+        uint64_t busyUntilCycle() const noexcept { return busyUntil; }
+
+        uint64_t beginCommand(uint64_t currentCycle, uint32_t sectors)
+        {
+            const uint64_t transfer = static_cast<uint64_t>(sectors) * kSectorSize * kIopClockHz / kCdvdBytesPerSecond;
+            busyUntil = std::max(busyUntil, currentCycle) + kCdvdCommandCycles + transfer;
+            return busyUntil;
+        }
+
+        bool dispatchImport(uint16_t ordinal, IopCpuState &cpu, uint64_t currentCycle)
         {
             const uint32_t a0 = cpu.gpr[4];
             const uint32_t a1 = cpu.gpr[5];
@@ -231,6 +250,7 @@ namespace ps2x::iop::detail
             case 6: // sceCdRead
                 if (readSectors(a0, a1, a2))
                 {
+                    const uint64_t readyCycle = beginCommand(currentCycle, a1);
                     signalCommandComplete();
                     if (callback.address != 0u)
                     {
@@ -238,6 +258,7 @@ namespace ps2x::iop::detail
                             callback.address,
                             callback.gp,
                             kCdvdCallbackRead,
+                            readyCycle,
                         };
                     }
                     cpu.gpr[2] = 1u;
@@ -247,8 +268,10 @@ namespace ps2x::iop::detail
                 return true;
 
             case 7: // sceCdSeek
+            {
                 currentLsn = a0;
                 lastError = kCdvdErrorNone;
+                const uint64_t readyCycle = beginCommand(currentCycle, 0u);
                 signalCommandComplete();
                 if (callback.address != 0u)
                 {
@@ -256,10 +279,12 @@ namespace ps2x::iop::detail
                         callback.address,
                         callback.gp,
                         kCdvdCallbackSeek,
+                        readyCycle,
                     };
                 }
                 cpu.gpr[2] = 1u;
                 return true;
+            }
 
             case 8: // sceCdGetError
                 cpu.gpr[2] = lastError;
@@ -269,7 +294,16 @@ namespace ps2x::iop::detail
                 cpu.gpr[2] = searchFile(a0, a1) ? 1u : 0u;
                 return true;
 
-            case 11: // sceCdSync
+            case 11: // sceCdSync(mode): 0 waits for the command to finish, 1 polls (1 = still busy)
+                if (currentCycle < busyUntil)
+                {
+                    if ((a0 & kCdvdSyncNonBlocking) != 0u)
+                    {
+                        cpu.gpr[2] = 1u;
+                        return true;
+                    }
+                    kernel.delayCurrentUntil(busyUntil, cpu); // outside a thread the emulator waits instead
+                }
                 cpu.gpr[2] = 0u;
                 return true;
 
@@ -279,6 +313,15 @@ namespace ps2x::iop::detail
 
             case 13: // sceCdDiskReady
                 cpu.gpr[2] = kCdvdReadyComplete;
+                return true;
+
+            case 14: // sceCdTrayReq(mode, u32 *traycnt)
+                // The host image is never ejected: open/close succeed, and a tray check (mode 2) reports
+                // no tray movement since the last check. Returning 0 here makes stream drivers (LCS's
+                // CDSTREAM.IRX) retry the check forever.
+                if (a0 == kCdvdTrayCheck && a1 != 0u)
+                    memory.write32(a1, 0u);
+                cpu.gpr[2] = 1u;
                 return true;
 
             case 24: // sceCdReadClock
@@ -772,6 +815,7 @@ namespace ps2x::iop::detail
         uint64_t imageHandle = 0u;
         bool virtualIsoBuilt = false;
         bool virtualIsoValid = false;
+        uint64_t busyUntil = 0u;
         uint32_t volumeSectors = 0u;
         std::vector<IsoNode> nodes;
         std::unordered_map<uint32_t, std::array<uint8_t, kSectorSize>> metadataSectors;
@@ -789,9 +833,14 @@ namespace ps2x::iop::detail
         m_impl->reset();
     }
 
-    bool IopCdvd::dispatchImport(uint16_t ordinal, IopCpuState &cpu)
+    bool IopCdvd::dispatchImport(uint16_t ordinal, IopCpuState &cpu, uint64_t currentCycle)
     {
-        return m_impl->dispatchImport(ordinal, cpu);
+        return m_impl->dispatchImport(ordinal, cpu, currentCycle);
+    }
+
+    uint64_t IopCdvd::busyUntilCycle() const noexcept
+    {
+        return m_impl->busyUntilCycle();
     }
 
     std::optional<IopCdvd::CompletionCallback> IopCdvd::takeCompletionCallback() noexcept

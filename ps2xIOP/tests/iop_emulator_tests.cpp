@@ -1444,7 +1444,8 @@ int main()
     host.cdRoot = virtualCdRoot.string();
     writeCdvdPvdReadIrx(host, 0x100u);
     const ModuleLoadResult cdvdPvdRead = iop.loadModuleBuffer(0x100u);
-    iop.runEeCycles(4096u);
+    // The read keeps the drive busy for a few milliseconds before its callback fires; run 10 ms of EE time.
+    iop.runEeCycles(8u * 36'864'000u / 100u);
     iop.onSifTransfer({
         SifTransferKind::GetOtherData,
         SifTransferPhase::BeforeCopy,
@@ -1466,7 +1467,8 @@ int main()
     host.logs.clear();
     writeCdvdSeekIrx(host, 0x100u);
     const ModuleLoadResult cdvdSeek = iop.loadModuleBuffer(0x100u);
-    iop.runEeCycles(4096u);
+    iop.runEeCycles(8u * 36'864'000u / 100u); // 10 ms: the seek keeps the drive busy before its callback
+
     iop.onSifTransfer({
         SifTransferKind::GetOtherData,
         SifTransferPhase::BeforeCopy,
