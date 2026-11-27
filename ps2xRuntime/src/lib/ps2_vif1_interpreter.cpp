@@ -304,7 +304,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 
     while (pos + 4 <= sizeBytes)
     {
-        if (m_vif1PendingPath2ImageQwc != 0u)
+        if (m_vif1PendingPath2ImageQwc != 0u && !m_vif1PendingPath2ViaDirect)
         {
             const uint32_t availableQw = (sizeBytes - pos) / 16u;
             if (availableQw == 0u)
@@ -498,13 +498,63 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             if (qwCount > 0)
             {
                 const bool directHl = (opcode == VIF_DIRECTHL);
-                submitGifPacket(GifPathId::Path2, data + pos, qwCount * 16, true, directHl);
+                const uint8_t *payload = data + pos;
+                uint32_t payloadQw = qwCount;
 
-                const uint32_t pendingImageQw = pendingGifImageQwc(data + pos, qwCount * 16u);
-                if (pendingImageQw != 0u)
+                // An IMAGE transfer announced by an earlier DIRECT continues in this DIRECT's data.
+                if (m_vif1PendingPath2ImageQwc != 0u && m_vif1PendingPath2ViaDirect)
                 {
-                    m_vif1PendingPath2ImageQwc = pendingImageQw;
-                    m_vif1PendingPath2DirectHl = directHl;
+                    const uint32_t chunkQw = std::min<uint32_t>(m_vif1PendingPath2ImageQwc, payloadQw);
+                    std::vector<uint8_t> imagePacket(16u + static_cast<size_t>(chunkQw) * 16u, 0u);
+                    const uint64_t imageTag =
+                        static_cast<uint64_t>(chunkQw & 0x7FFFu) |
+                        ((m_vif1PendingPath2ImageQwc == chunkQw) ? (1ull << 15) : 0ull) |
+                        (static_cast<uint64_t>(kGifFmtImage) << 58);
+                    std::memcpy(imagePacket.data(), &imageTag, sizeof(imageTag));
+                    std::memcpy(imagePacket.data() + 16u, payload, static_cast<size_t>(chunkQw) * 16u);
+                    submitGifPacket(GifPathId::Path2, imagePacket.data(), static_cast<uint32_t>(imagePacket.size()), true, directHl);
+                    m_vif1PendingPath2ImageQwc -= chunkQw;
+                    if (m_vif1PendingPath2ImageQwc == 0u)
+                    {
+                        m_vif1PendingPath2DirectHl = false;
+                        m_vif1PendingPath2ViaDirect = false;
+                    }
+                    payload += chunkQw * 16u;
+                    payloadQw -= chunkQw;
+                }
+
+                if (payloadQw > 0u)
+                {
+                    submitGifPacket(GifPathId::Path2, payload, payloadQw * 16u, true, directHl);
+
+                    const uint32_t pendingImageQw = pendingGifImageQwc(payload, payloadQw * 16u);
+                    if (pendingImageQw != 0u)
+                    {
+                        m_vif1PendingPath2ImageQwc = pendingImageQw;
+                        m_vif1PendingPath2DirectHl = directHl;
+                        // Hardware keeps parsing VIFcodes after a DIRECT: if the next command (after up to three
+                        // padding NOPs) is another DIRECT/DIRECTHL, the image continues in its data. Otherwise keep
+                        // the legacy raw-qword continuation.
+                        bool viaDirect = false;
+                        if (!truncated)
+                        {
+                            uint32_t peek = pos + qwCount * 16u;
+                            for (int skipped = 0; skipped <= 3 && peek + 4u <= sizeBytes; ++skipped, peek += 4u)
+                            {
+                                uint32_t word = 0u;
+                                std::memcpy(&word, data + peek, 4);
+                                const uint8_t nextOp = static_cast<uint8_t>((word >> 24) & 0x7Fu);
+                                if (nextOp == VIF_DIRECT || nextOp == VIF_DIRECTHL)
+                                {
+                                    viaDirect = true;
+                                    break;
+                                }
+                                if (word != 0u)
+                                    break;
+                            }
+                        }
+                        m_vif1PendingPath2ViaDirect = viaDirect;
+                    }
                 }
             }
 

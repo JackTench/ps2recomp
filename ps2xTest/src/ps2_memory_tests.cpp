@@ -2865,6 +2865,58 @@ void register_ps2_memory_tests()
             t.IsTrue(imageOk, "raw qwords after a DIRECT image tag should continue the PATH2 image upload");
         });
 
+        tc.Run("VIF1 image split across DIRECT commands keeps parsing VIFcodes", [](TestCase &t)
+        {
+            // LCS uploads textures as DIRECT(setup + IMAGE tag), padding NOPs, DIRECT(pixels): the second DIRECT's
+            // data continues the image and the VIF must keep decoding VIFcodes around it.
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+
+            GS gs;
+            gs.init(mem.getGSVRAM(), static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &mem.gs());
+            GifArbiter arbiter([&](const uint8_t *data, uint32_t sizeBytes)
+            {
+                gs.processGIFPacket(data, sizeBytes);
+            });
+            mem.setGifArbiter(&arbiter);
+
+            gs.writeRegister(GS_REG_BITBLTBUF, (1ull << 16) | (1ull << 48));
+            gs.writeRegister(GS_REG_TRXPOS, 0ull);
+            gs.writeRegister(GS_REG_TRXREG, (4ull << 0) | (1ull << 32));
+            gs.writeRegister(GS_REG_TRXDIR, 0ull);
+
+            std::vector<uint8_t> packet;
+            appendU32(packet, makeVifCmd(0x50u, 0u, 1u)); // DIRECT 1: IMAGE tag for one qword
+            appendU64(packet, makeGifTag(1u, GIF_FMT_IMAGE, 0u, true));
+            appendU64(packet, 0ull);
+            appendU32(packet, 0u);                        // NOP padding to the next qword-aligned DIRECT
+            appendU32(packet, 0u);
+            appendU32(packet, 0u);
+            appendU32(packet, makeVifCmd(0x50u, 0u, 1u)); // DIRECT 1: the pixels
+            for (uint32_t i = 0; i < 16u; ++i)
+                packet.push_back(static_cast<uint8_t>(0xE0u + i));
+            appendU32(packet, makeVifCmd(0x07u, 0u, 0x1234u)); // MARK after the upload must still be decoded
+
+            mem.processVIF1Data(packet.data(), static_cast<uint32_t>(packet.size()));
+
+            const uint8_t *vramOut = mem.getGSVRAM();
+            bool imageOk = true;
+            for (uint32_t x = 0; x < 4u && imageOk; ++x)
+            {
+                const uint32_t off = GSPSMCT32::addrPSMCT32(0u, 1u, x, 0u);
+                for (uint32_t c = 0; c < 4u; ++c)
+                {
+                    if (vramOut[off + c] != static_cast<uint8_t>(0xE0u + x * 4u + c))
+                    {
+                        imageOk = false;
+                        break;
+                    }
+                }
+            }
+            t.IsTrue(imageOk, "the second DIRECT's data should land in VRAM as the image");
+            t.Equals(mem.vif1_regs.mark, 0x1234u, "VIFcodes after the split image should still be decoded");
+        });
+
         tc.Run("VIF1 DIRECT finds an image continuation after packed setup", [](TestCase &t)
         {
             PS2Memory mem;
