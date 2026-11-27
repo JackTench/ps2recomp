@@ -434,6 +434,7 @@ namespace ps2_syscalls
         {
             std::vector<GuestDirEntry> entries;
             size_t next = 0;
+            bool isoNames = false; // cdrom: report ISO 9660 file names with their ";1" version
         };
         constexpr int32_t kDirHandleBase = 64; // keep clear of VFS file descriptors
         constexpr uint32_t kSceDirentNameOffset = 64u; // after struct sce_stat
@@ -465,6 +466,10 @@ namespace ps2_syscalls
         }
 
         GuestDirHandle handle;
+        // cdvdman lists disc files the way ISO 9660 records them, "NAME.EXT;1"; games build
+        // lookup tables from these names (LCS appends ";1" to every name it looks up).
+        handle.isoNames = (ps2Path[0] == 'c' || ps2Path[0] == 'C') &&
+                          (std::strncmp(ps2Path + 1, "drom", 4) == 0 || std::strncmp(ps2Path + 1, "DROM", 4) == 0);
         for (const auto &item : std::filesystem::directory_iterator(hostPath, ec))
         {
             GuestDirEntry entry;
@@ -513,11 +518,19 @@ namespace ps2_syscalls
                 return;
             }
             entry = it->second.entries[it->second.next++];
+            if (it->second.isoNames && !entry.directory && entry.name.find(';') == std::string::npos)
+                entry.name += ";1";
         }
 
         std::memset(dirent, 0, kSceDirentSize);
         io_stat_t guest{};
-        guest.mode = (entry.directory ? kFioSoIfDir : kFioSoIfReg) | kFioSoIROth | kFioSoIXOth;
+        // Report the entry type in both conventions: iomanX-style S_IFDIR/S_IFREG (0x1000/0x2000,
+        // what LCS's disc scan tests with mode & 0xF000) and the ioman-style flags (0x20/0x10)
+        // fioGetstat uses. Neither set of type bits collides with the other's meaning.
+        constexpr uint32_t kIomanXIfDir = 0x1000u;
+        constexpr uint32_t kIomanXIfReg = 0x2000u;
+        guest.mode = (entry.directory ? (kIomanXIfDir | kFioSoIfDir) : (kIomanXIfReg | kFioSoIfReg)) |
+                     kFioSoIROth | kFioSoIXOth;
         guest.size = static_cast<uint32_t>(entry.size & 0xFFFFFFFFu);
         guest.hisize = static_cast<uint32_t>(entry.size >> 32u);
         std::memcpy(dirent, &guest, sizeof(guest));
