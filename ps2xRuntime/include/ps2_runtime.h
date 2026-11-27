@@ -20,6 +20,7 @@
 #include <mutex>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -295,6 +296,7 @@ public:
     [[nodiscard]] bool stopIopModule(int32_t moduleId, int32_t *result = nullptr);
     [[nodiscard]] int32_t findIopModuleByAddress(uint32_t iopAddress) const noexcept;
     [[nodiscard]] int32_t findIopModuleByName(std::string_view name) const;
+    [[nodiscard]] std::optional<uint32_t> iopDiscFileLsn(const std::filesystem::path &hostPath);
     [[nodiscard]] ps2x::iop::DebugSnapshot iopDebugSnapshot() const;
     uint32_t allocateIopMemory(uint32_t size, uint32_t alignment = 16u);
     bool freeIopMemory(uint32_t address);

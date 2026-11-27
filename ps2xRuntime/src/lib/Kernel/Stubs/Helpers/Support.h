@@ -322,7 +322,7 @@ namespace
         }
     }
 
-    bool registerCdFile(const std::string &ps2Path, CdFileEntry &entryOut)
+    bool registerCdFile(const std::string &ps2Path, CdFileEntry &entryOut, PS2Runtime *runtime = nullptr)
     {
         const std::string key = cdPathKey(ps2Path);
         if (key.empty())
@@ -389,10 +389,18 @@ namespace
         CdFileEntry entry;
         entry.hostPath = path;
         entry.sizeBytes = static_cast<uint32_t>(std::min<uint64_t>(sizeBytes, 0xFFFFFFFFu));
-        entry.baseLbn = g_nextPseudoLbn;
         entry.sectors = sectorsForBytes(sizeBytes);
-
-        g_nextPseudoLbn += entry.sectors + 1;
+        // Use the LSN the IOP's cdvdman serves this file at, so a sector number the game gets here and
+        // passes to an IRX (e.g. LCS's CDSTREAM) reads the same file there. Pseudo LBNs are a fallback.
+        if (const std::optional<uint32_t> iopLsn = runtime ? runtime->iopDiscFileLsn(path) : std::nullopt)
+        {
+            entry.baseLbn = *iopLsn;
+        }
+        else
+        {
+            entry.baseLbn = g_nextPseudoLbn;
+            g_nextPseudoLbn += entry.sectors + 1;
+        }
         g_cdFilesByKey.emplace(key, entry);
         entryOut = entry;
         g_lastCdError = 0;

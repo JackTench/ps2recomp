@@ -616,7 +616,7 @@ namespace ps2_stubs
         }
 
         CdFileEntry entry;
-        bool found = registerCdFile(path, entry);
+        bool found = registerCdFile(path, entry, runtime);
         CdFileEntry resolvedEntry = entry;
         std::string resolvedPath;
 

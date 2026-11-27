@@ -353,6 +353,25 @@ namespace ps2x::iop::detail
             }
         }
 
+        std::optional<uint32_t> discFileLsn(const std::filesystem::path &hostPath)
+        {
+            if (!host.hostPath(HostPathKind::CdImage).empty() || !buildVirtualIso())
+                return std::nullopt;
+            std::error_code error;
+            const uint64_t size = std::filesystem::file_size(hostPath, error);
+            if (error)
+                return std::nullopt;
+            for (const IsoNode &node : nodes)
+            {
+                if (node.directory || node.size != std::min<uint64_t>(size, std::numeric_limits<uint32_t>::max()))
+                    continue;
+                if (std::filesystem::equivalent(node.hostPath, hostPath, error) && !error)
+                    return node.lsn;
+                error.clear();
+            }
+            return std::nullopt;
+        }
+
         std::optional<CompletionCallback> takeCompletionCallback() noexcept
         {
             std::optional<CompletionCallback> result = completionCallback;
@@ -778,5 +797,13 @@ namespace ps2x::iop::detail
     std::optional<IopCdvd::CompletionCallback> IopCdvd::takeCompletionCallback() noexcept
     {
         return m_impl->takeCompletionCallback();
+    }
+}
+
+namespace ps2x::iop::detail
+{
+    std::optional<uint32_t> IopCdvd::discFileLsn(const std::filesystem::path &hostPath)
+    {
+        return m_impl->discFileLsn(hostPath);
     }
 }

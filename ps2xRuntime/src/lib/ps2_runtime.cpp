@@ -671,6 +671,11 @@ int32_t PS2Runtime::findIopModuleByAddress(uint32_t iopAddress) const noexcept
     return m_iopSubsystem->findModuleByAddress(iopAddress);
 }
 
+std::optional<uint32_t> PS2Runtime::iopDiscFileLsn(const std::filesystem::path &hostPath)
+{
+    return m_iopSubsystem ? m_iopSubsystem->discFileLsn(hostPath) : std::nullopt;
+}
+
 int32_t PS2Runtime::findIopModuleByName(std::string_view name) const
 {
     return m_iopSubsystem->findModuleByName(name);

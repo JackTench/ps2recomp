@@ -174,6 +174,11 @@ namespace ps2x::iop
         return m_impl->emulator.findModuleByName(name);
     }
 
+    std::optional<uint32_t> IopSubsystem::discFileLsn(const std::filesystem::path &hostPath)
+    {
+        return m_impl->emulator.discFileLsn(hostPath);
+    }
+
     void IopSubsystem::runEeCycles(uint64_t eeCycles) noexcept
     {
         m_impl->emulator.runEeCycles(eeCycles);

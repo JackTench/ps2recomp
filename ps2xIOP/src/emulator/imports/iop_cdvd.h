@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 
@@ -35,6 +36,9 @@ namespace ps2x::iop::detail
 
         [[nodiscard]] bool dispatchImport(uint16_t ordinal, IopCpuState &cpu);
         [[nodiscard]] std::optional<CompletionCallback> takeCompletionCallback() noexcept;
+        // LSN of a host file on the virtual disc that cdvdman serves from the CD root folder, or nullopt
+        // when the file is not on it or a real disc image is configured (its LSNs come from the image).
+        [[nodiscard]] std::optional<uint32_t> discFileLsn(const std::filesystem::path &hostPath);
 
     private:
         class Impl;

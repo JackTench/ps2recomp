@@ -928,6 +928,11 @@ namespace ps2x::iop::detail
         return -1;
     }
 
+    std::optional<uint32_t> IopEmulator::discFileLsn(const std::filesystem::path &hostPath)
+    {
+        return m_impl->cdvd.discFileLsn(hostPath);
+    }
+
     int32_t IopEmulator::findModuleByName(std::string_view name) const
     {
         // Match the way games name modules: case-insensitive, without path or ".irx".

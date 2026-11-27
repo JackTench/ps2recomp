@@ -3,7 +3,9 @@
 #include "ps2x/iop/iop_host.h"
 #include "ps2x/iop/iop_types.h"
 
+#include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -29,6 +31,9 @@ namespace ps2x::iop
         // Returns the id of the physical IRX whose image contains the IOP address, or -1.
         [[nodiscard]] int32_t findModuleByAddress(uint32_t iopAddress) const noexcept;
         [[nodiscard]] int32_t findModuleByName(std::string_view name) const;
+        // LSN the IOP's cdvdman gives a host file under the CD root, so EE-side CD stubs hand out the same
+        // sector numbers IRX modules later read (see IopCdvd::discFileLsn).
+        [[nodiscard]] std::optional<uint32_t> discFileLsn(const std::filesystem::path &hostPath);
         void runEeCycles(uint64_t eeCycles) noexcept;
 
         [[nodiscard]] RpcAbi selectRpcAbi(const RpcAbiRequest &request) const;
