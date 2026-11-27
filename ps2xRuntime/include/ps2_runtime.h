@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <map>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -384,6 +385,11 @@ public:
     uint32_t guestCalloc(uint32_t count, uint32_t size, uint32_t alignment = 16u);
     uint32_t guestRealloc(uint32_t guestAddr, uint32_t newSize, uint32_t alignment = 16u);
     void guestFree(uint32_t guestAddr);
+    // Memory for the runtime's own guest-visible scratch (HLE callback data, packets, IOP-side buffers).
+    // Comes from EE kernel RAM so it never overlaps memory a game manages itself; falls back to guestMalloc
+    // when that pool is full. Free with guestFree.
+    uint32_t guestScratchMalloc(uint32_t size, uint32_t alignment = 16u);
+    static constexpr uint32_t guestScratchBase() { return kKernelScratchBase; }
     uint32_t guestHeapBase() const;
     uint32_t guestHeapEnd() const;
     uint32_t guestHeapLimit() const;
@@ -512,10 +518,17 @@ private:
     std::unordered_map<uint32_t, uint32_t> m_eeSyscallOverrides;
     std::unordered_set<uint32_t> m_eeSyscallMirrorAddresses;
     mutable std::mutex m_guestHeapMutex;
-    // EE kernel RAM (below 0x80000, where the syscall table mirror also lives) that no game touches: the
-    // real kernel runs interrupt handlers and callbacks on its own stacks there.
-    static constexpr uint32_t kKernelCallbackStackBase = 0x00020000u;
+    // EE kernel RAM (below 0x80000, where the syscall table mirror also lives) is never used by games; the
+    // real kernel keeps its own data and handler stacks there. [0x20000, 0x40000) serves the runtime's
+    // scratch allocations, [0x40000, 0x80000) its callback stacks.
+    static constexpr uint32_t kKernelScratchBase = 0x00020000u;
+    static constexpr uint32_t kKernelScratchEnd = 0x00040000u;
+    static constexpr uint32_t kKernelCallbackStackBase = 0x00040000u;
     static constexpr uint32_t kKernelCallbackStackEnd = 0x00080000u;
+    mutable std::mutex m_kernelScratchMutex;
+    std::map<uint32_t, uint32_t> m_kernelScratchFree; // base -> size of free ranges
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> m_kernelScratchBlocks; // address -> (base, size)
+    void resetKernelScratchLocked();
     mutable std::mutex m_asyncCallbackStackMutex;
     std::vector<GuestHeapBlock> m_guestHeapBlocks;
     uint32_t m_guestHeapBase = 0x00100000u;

@@ -586,6 +586,10 @@ PS2Runtime::PS2Runtime()
     m_asyncCallbackStackTop = PS2_RAM_SIZE;
     m_kernelCallbackStackTop = kKernelCallbackStackEnd;
     m_kernelCallbackStacksExhausted = false;
+    {
+        std::lock_guard<std::mutex> scratchLock(m_kernelScratchMutex);
+        resetKernelScratchLocked();
+    }
 }
 
 void PS2Runtime::setDebugUiCallbacks(DebugUiCallback initCallback,
@@ -1072,6 +1076,10 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
         m_asyncCallbackStackTop = PS2_RAM_SIZE;
         m_kernelCallbackStackTop = kKernelCallbackStackEnd;
         m_kernelCallbackStacksExhausted = false;
+    }
+    {
+        std::lock_guard<std::mutex> scratchLock(m_kernelScratchMutex);
+        resetKernelScratchLocked();
     }
 
     LoadedModule module;
@@ -2048,10 +2056,77 @@ uint32_t PS2Runtime::guestRealloc(uint32_t guestAddr, uint32_t newSize, uint32_t
     return newAddr;
 }
 
+
+void PS2Runtime::resetKernelScratchLocked()
+{
+    m_kernelScratchFree.clear();
+    m_kernelScratchBlocks.clear();
+    m_kernelScratchFree.emplace(kKernelScratchBase, kKernelScratchEnd - kKernelScratchBase);
+}
+
+uint32_t PS2Runtime::guestScratchMalloc(uint32_t size, uint32_t alignment)
+{
+    if (size == 0u)
+        return 0u;
+    const uint32_t align = (alignment < 16u || (alignment & (alignment - 1u)) != 0u) ? 16u : alignment;
+    const uint32_t need = (size + 15u) & ~15u;
+    {
+        std::lock_guard<std::mutex> lock(m_kernelScratchMutex);
+        if (m_kernelScratchFree.empty() && m_kernelScratchBlocks.empty())
+            resetKernelScratchLocked();
+        for (auto it = m_kernelScratchFree.begin(); it != m_kernelScratchFree.end(); ++it)
+        {
+            const uint32_t base = it->first;
+            const uint32_t rangeSize = it->second;
+            const uint32_t addr = (base + align - 1u) & ~(align - 1u);
+            if (addr + need > base + rangeSize)
+                continue;
+            m_kernelScratchFree.erase(it);
+            if (addr > base)
+                m_kernelScratchFree.emplace(base, addr - base);
+            if (addr + need < base + rangeSize)
+                m_kernelScratchFree.emplace(addr + need, base + rangeSize - (addr + need));
+            m_kernelScratchBlocks.emplace(addr, std::make_pair(addr, need));
+            return addr;
+        }
+    }
+    // Pool exhausted (or the request is too large): fall back to the shared guest heap.
+    return guestMalloc(size, alignment);
+}
+
 void PS2Runtime::guestFree(uint32_t guestAddr)
 {
     if (guestAddr == 0u)
     {
+        return;
+    }
+    if (guestAddr >= kKernelScratchBase && guestAddr < kKernelScratchEnd)
+    {
+        std::lock_guard<std::mutex> lock(m_kernelScratchMutex);
+        const auto block = m_kernelScratchBlocks.find(guestAddr);
+        if (block == m_kernelScratchBlocks.end())
+            return;
+        uint32_t base = block->second.first;
+        uint32_t size = block->second.second;
+        m_kernelScratchBlocks.erase(block);
+        // Coalesce with neighbouring free ranges.
+        auto next = m_kernelScratchFree.lower_bound(base);
+        if (next != m_kernelScratchFree.end() && next->first == base + size)
+        {
+            size += next->second;
+            next = m_kernelScratchFree.erase(next);
+        }
+        if (next != m_kernelScratchFree.begin())
+        {
+            auto prev = std::prev(next);
+            if (prev->first + prev->second == base)
+            {
+                base = prev->first;
+                size += prev->second;
+                m_kernelScratchFree.erase(prev);
+            }
+        }
+        m_kernelScratchFree.emplace(base, size);
         return;
     }
 
