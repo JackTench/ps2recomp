@@ -2599,6 +2599,22 @@ void PS2Runtime::run()
             m_debugUiDrawCallback(*this, m_debugUiUserData);
         }
         EndDrawing();
+        {
+            // PS2X_SCREENSHOT_EVERY=N saves the game window to ps2x_shot_<frame>.png every N host
+            // frames, for checking unattended runs (e.g. together with PS2X_PAD_SCRIPT).
+            static const int s_shotEvery = []()
+            {
+                const char *value = std::getenv("PS2X_SCREENSHOT_EVERY");
+                return value ? std::atoi(value) : 0;
+            }();
+            static int s_shotFrame = 0;
+            if (s_shotEvery > 0 && (++s_shotFrame % s_shotEvery) == 0)
+            {
+                char name[64];
+                std::snprintf(name, sizeof(name), "ps2x_shot_%05d.png", s_shotFrame);
+                TakeScreenshot(name);
+            }
+        }
 
         if (WindowShouldClose())
         {

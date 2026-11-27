@@ -1,6 +1,12 @@
 #include "runtime/ps2_pad.h"
 #include "ps2_host_backend.h"
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <vector>
 
 namespace
 {
@@ -23,6 +29,84 @@ namespace
     constexpr uint16_t PAD_L1 = 0x0400u;
     constexpr uint16_t PAD_R2 = 0x0200u;
     constexpr uint16_t PAD_L2 = 0x0100u;
+
+    // PS2X_PAD_SCRIPT: scripted presses for unattended runs, applied on top of host input.
+    // Comma-separated "seconds:button[+button...][:hold_ms]", timed from runtime start,
+    // e.g. PS2X_PAD_SCRIPT="25:start,27:cross:250". Hold defaults to 150 ms.
+    struct ScriptedPress
+    {
+        double atSeconds = 0.0;
+        double holdSeconds = 0.15;
+        uint16_t mask = 0u;
+    };
+
+    const auto kRuntimeStart = std::chrono::steady_clock::now();
+
+    uint16_t buttonMaskByName(const std::string &name)
+    {
+        static const struct { const char *name; uint16_t mask; } kButtons[] = {
+            {"up", PAD_UP}, {"down", PAD_DOWN}, {"left", PAD_LEFT}, {"right", PAD_RIGHT},
+            {"cross", PAD_CROSS}, {"circle", PAD_CIRCLE}, {"square", PAD_SQUARE}, {"triangle", PAD_TRIANGLE},
+            {"l1", PAD_L1}, {"r1", PAD_R1}, {"l2", PAD_L2}, {"r2", PAD_R2},
+            {"l3", PAD_L3}, {"r3", PAD_R3}, {"start", PAD_START}, {"select", PAD_SELECT},
+        };
+        for (const auto &button : kButtons)
+        {
+            if (name == button.name)
+                return button.mask;
+        }
+        return 0u;
+    }
+
+    std::vector<ScriptedPress> parsePadScript()
+    {
+        std::vector<ScriptedPress> presses;
+        const char *env = std::getenv("PS2X_PAD_SCRIPT");
+        if (!env || !*env)
+            return presses;
+        std::stringstream entries(env);
+        std::string entry;
+        while (std::getline(entries, entry, ','))
+        {
+            std::stringstream fields(entry);
+            std::string at, buttons, hold;
+            std::getline(fields, at, ':');
+            std::getline(fields, buttons, ':');
+            std::getline(fields, hold, ':');
+            ScriptedPress press;
+            press.atSeconds = std::atof(at.c_str());
+            if (!hold.empty())
+                press.holdSeconds = std::atof(hold.c_str()) / 1000.0;
+            std::stringstream names(buttons);
+            std::string name;
+            while (std::getline(names, name, '+'))
+            {
+                const uint16_t mask = buttonMaskByName(name);
+                if (mask == 0u)
+                    std::cerr << "[PS2X_PAD_SCRIPT] unknown button '" << name << "' in '" << entry << "'" << std::endl;
+                press.mask |= mask;
+            }
+            if (press.mask != 0u)
+                presses.push_back(press);
+        }
+        std::cerr << "[PS2X_PAD_SCRIPT] " << presses.size() << " scripted press(es)" << std::endl;
+        return presses;
+    }
+
+    uint16_t scriptedButtonsDown()
+    {
+        static const std::vector<ScriptedPress> s_script = parsePadScript();
+        if (s_script.empty())
+            return 0u;
+        const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - kRuntimeStart).count();
+        uint16_t down = 0u;
+        for (const ScriptedPress &press : s_script)
+        {
+            if (now >= press.atSeconds && now < press.atSeconds + press.holdSeconds)
+                down |= press.mask;
+        }
+        return down;
+    }
 }
 
 bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t size)
@@ -118,6 +202,8 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
         if (IsKeyDown(KEY_TAB))
             clearBit(PAD_SELECT);
     }
+
+    btns &= static_cast<uint16_t>(~scriptedButtonsDown());
 
     data[2] = static_cast<uint8_t>(btns & 0xFF);
     data[3] = static_cast<uint8_t>(btns >> 8);
