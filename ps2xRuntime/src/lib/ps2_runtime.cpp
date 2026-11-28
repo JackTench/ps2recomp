@@ -7,6 +7,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/ee_scheduler.h"
+#include "runtime/ps2_control.h"
 #include "ThreadNaming.h"
 #include "Kernel/Stubs/Audio.h"
 #include "Kernel/Stubs/GS.h"
@@ -27,6 +28,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <thread>
 #include <unordered_map>
 #include <sstream>
@@ -2583,6 +2585,28 @@ void PS2Runtime::run()
 
     std::atomic<bool> gameThreadFinished{false};
 
+    // PS2X_CONTROL=<socket path> opens the live control channel (see runtime/ps2_control.h).
+    std::unique_ptr<ps2_control::Channel> control;
+    if (const char *controlPath = std::getenv("PS2X_CONTROL"); controlPath && *controlPath)
+    {
+        ps2_control::Hooks hooks;
+        hooks.rdram = m_memory.getRDRAM();
+        hooks.requestStop = [this]()
+        { requestStop(); };
+        control = std::make_unique<ps2_control::Channel>(std::move(hooks));
+        std::string error;
+        if (control->listen(controlPath, &error))
+        {
+            ps2_control::setActive(control.get());
+            std::cerr << "[PS2X_CONTROL] listening on " << controlPath << std::endl;
+        }
+        else
+        {
+            std::cerr << "[PS2X_CONTROL] disabled: " << error << std::endl;
+            control.reset();
+        }
+    }
+
     // Rasterize on a GS thread so the EE keeps running while primitives are drawn; PS2X_GS_ASYNC=0 keeps
     // drawing on the game thread.
     {
@@ -2655,6 +2679,18 @@ void PS2Runtime::run()
         uint32_t presentWidth = FB_WIDTH;
         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
         UploadFrame(frameTex, this, presentWidth, presentHeight);
+        if (control)
+        {
+            std::string shotPath;
+            if (control->takeScreenshotRequest(shotPath))
+            {
+                Image shot = LoadImageFromTexture(frameTex);
+                ImageCrop(&shot, Rectangle{0.0f, 0.0f, static_cast<float>(presentWidth), static_cast<float>(presentHeight)});
+                const bool written = ExportImage(shot, shotPath.c_str());
+                UnloadImage(shot);
+                control->completeScreenshot(written, presentWidth, presentHeight);
+            }
+        }
 
         BeginDrawing();
         ClearBackground(BLACK);
@@ -2703,10 +2739,15 @@ void PS2Runtime::run()
     }
 
     requestStop();
+    if (control)
+    {
+        control->shutdown(); // releases a paused game thread
+    }
     if (gameThread.joinable())
     {
         gameThread.join();
     }
+    ps2_control::setActive(nullptr);
 
     if (m_debugUiInitialized && m_debugUiShutdownCallback)
     {

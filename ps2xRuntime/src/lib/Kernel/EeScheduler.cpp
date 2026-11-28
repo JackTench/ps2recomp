@@ -1,4 +1,5 @@
 #include "runtime/ee_scheduler.h"
+#include "runtime/ps2_control.h"
 
 #include "ps2_log.h"
 #include "ps2_runtime_macros.h"
@@ -161,6 +162,10 @@ void EeScheduler::run()
 
     while (!m_stopRequested.load(std::memory_order_acquire))
     {
+        if (ps2_control::Channel *control = ps2_control::active())
+        {
+            control->waitWhilePaused();
+        }
         processPendingEvents();
         if (m_stopRequested.load(std::memory_order_acquire))
         {
@@ -414,6 +419,10 @@ void EeScheduler::accountCycles(uint32_t cycles) noexcept
 
 void EeScheduler::advanceGuestCycles(uint32_t cycles) noexcept
 {
+    if (ps2_control::Channel *control = ps2_control::active())
+    {
+        control->waitWhilePaused();
+    }
     const uint64_t elapsed = std::max<uint64_t>(1u, cycles);
     m_eeCycle += elapsed;
     m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(elapsed);
@@ -1923,6 +1932,10 @@ void EeScheduler::processEvent(const EeEvent &event)
         else
         {
             m_runtime.memory().gs().csr.fetch_and(~0x2000ull, std::memory_order_acq_rel);
+        }
+        if (ps2_control::Channel *control = ps2_control::active())
+        {
+            control->onVBlank(m_vsyncTick);
         }
         writeGuestU32(m_vsyncFlagAddress, 1u);
         if (m_vsyncTickAddress != 0u)

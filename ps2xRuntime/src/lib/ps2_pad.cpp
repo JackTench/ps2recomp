@@ -1,4 +1,5 @@
 #include "runtime/ps2_pad.h"
+#include "runtime/ps2_control.h"
 #include "ps2_host_backend.h"
 #include <algorithm>
 #include <chrono>
@@ -249,6 +250,10 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
     {
         if (scripted.stickMask & (1u << axis))
             data[kStickByte[axis]] = scripted.stick[axis];
+    }
+    if (const ps2_control::Channel *control = ps2_control::active())
+    {
+        control->applyPad(btns, data);
     }
 
     data[2] = static_cast<uint8_t>(btns & 0xFF);
