@@ -834,6 +834,9 @@ bool PS2Runtime::initialize(const char *title)
         SetConfigFlags(FLAG_WINDOW_RESIZABLE);
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
         InitAudioDevice();
+        // PS2X_MUTE=1 silences all output (unattended test runs); audio is still decoded and timed.
+        if (const char *mute = std::getenv("PS2X_MUTE"); mute && *mute && *mute != '0')
+            SetMasterVolume(0.0f);
         m_audioBackend.setAudioReady(IsAudioDeviceReady());
 #endif
         SetTargetFPS(60);
