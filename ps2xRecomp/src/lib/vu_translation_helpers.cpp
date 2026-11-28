@@ -164,17 +164,15 @@ namespace ps2recomp
 
     std::string CodeGenerator::translateVU_VCALLMSR(const Instruction &inst)
     {
-        // VCALLMSR calls a VU0 microprogram at address stored in integer register
-        uint8_t vis_reg_idx = inst.rd; // Source integer register (vis)
-
-        return fmt::format(
-            "{{ "
-            "    uint16_t instr_index = ctx->vi[{}] & 0x1FF; "             // Get instruction index from VI[IS], mask to 9 bits
-            "    uint32_t target_byte_addr = (uint32_t)instr_index << 3; " // Convert to byte address
-            "    ctx->vu0_pc = target_byte_addr; "
-            "    runtime->vu0StartMicroProgram(rdram, ctx, target_byte_addr); "
-            "}}",
-            vis_reg_idx);
+        // VCALLMSR calls the VU0 microprogram whose instruction index is in CMSAR0. Its IS field always
+        // encodes 27 (CMSAR0's control register number), which is not an index into the 16 VI registers.
+        (void)inst;
+        return "{ "
+               "    uint16_t instr_index = ctx->vu0_cmsar0 & 0x1FF; "         // CMSAR0 holds the start address / 8
+               "    uint32_t target_byte_addr = (uint32_t)instr_index << 3; " // Convert to byte address
+               "    ctx->vu0_pc = target_byte_addr; "
+               "    runtime->vu0StartMicroProgram(rdram, ctx, target_byte_addr); "
+               "}";
     }
 
     std::string CodeGenerator::translateVU_VRNEXT(const Instruction &inst)

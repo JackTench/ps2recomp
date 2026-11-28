@@ -1,6 +1,7 @@
 #include <cstring>
 #include "MiniTest.h"
 #include "ps2recomp/code_generator.h"
+#include "ps2recomp/r5900_decoder.h"
 #include "ps2recomp/instructions.h"
 #include "ps2recomp/ps2_recompiler.h"
 #include "ps2recomp/types.h"
@@ -190,6 +191,21 @@ void register_code_generator_tests()
                  "the registration source must use the same unambiguous declaration header");
         t.IsTrue(registration.find("#include <ps2_recompiled_stubs.h>") != std::string::npos,
                  "the registration source must use the same unambiguous stub header");
+    });
+
+    tc.Run("VCALLMSR starts the microprogram at CMSAR0", [](TestCase &t) {
+        // 0x4A00D839 is VCALLMSR as LCS encodes it: the IS field holds 27, CMSAR0's control register number.
+        R5900Decoder decoder;
+        const Instruction inst = decoder.decodeInstruction(0x2E3DF0, 0x4A00D839u);
+        CodeGenerator gen({}, {});
+        const std::string code = gen.translateInstruction(inst);
+
+        t.IsTrue(code.find("ctx->vu0_cmsar0") != std::string::npos,
+                 "VCALLMSR must read its start address from CMSAR0");
+        t.IsTrue(code.find("ctx->vi[27]") == std::string::npos,
+                 "VCALLMSR must not index the 16 VI registers with the CMSAR0 register number");
+        t.IsTrue(code.find("vu0StartMicroProgram") != std::string::npos,
+                 "VCALLMSR must still start the VU0 microprogram");
     });
 
     tc.Run("unsigned integer loads use explicit zero extension", [](TestCase &t) {
