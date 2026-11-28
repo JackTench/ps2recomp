@@ -2,11 +2,13 @@
 #include "ps2_stubs.h"
 #include "ps2_syscalls.h"
 #include "Stubs/Pad.h"
+#include "runtime/ps2_pad.h"
 
 #include <cstring>
 #include <vector>
 #include <cstdint>
 #include <string>
+#include <sstream>
 
 
 namespace
@@ -588,6 +590,38 @@ void register_pad_input_tests()
             ps2_stubs::scePadReqIntToStr(rdram.data(), &ctx, nullptr);
             const char *reqStr = reinterpret_cast<const char *>(rdram.data() + kPadDataAddr + 64);
             t.IsTrue(std::string(reqStr).find("COMPLETE") != std::string::npos, "req string should include COMPLETE");
+        });
+        tc.Run("pad script parses buttons and stick axes", [](TestCase &t)
+               {
+            const auto script = ps2_pad_script::parse("25:start,60:cross+ly=-1+lx=0.5:2000,61:ly=1:100");
+            t.Equals(script.size(), static_cast<size_t>(3), "three entries");
+
+            const auto idle = ps2_pad_script::stateAt(script, 10.0);
+            t.Equals(idle.buttons, static_cast<uint16_t>(0u), "nothing pressed before the first entry");
+            t.Equals(idle.stickMask, static_cast<uint8_t>(0u), "no stick driven before the first entry");
+
+            const auto walk = ps2_pad_script::stateAt(script, 60.5);
+            t.Equals(walk.buttons, kPadBtnCross, "cross held during the entry");
+            t.Equals(walk.stick[ps2_pad_script::kStickLY], static_cast<uint8_t>(1u), "ly=-1 is full up");
+            t.Equals(walk.stick[ps2_pad_script::kStickLX], static_cast<uint8_t>(191u), "lx=0.5 is half right");
+            t.Equals(walk.stickMask, static_cast<uint8_t>(0x3u), "only the left stick is driven");
+
+            const auto overlap = ps2_pad_script::stateAt(script, 61.05);
+            t.Equals(overlap.stick[ps2_pad_script::kStickLY], static_cast<uint8_t>(255u), "later entry wins on a shared axis");
+            t.Equals(overlap.stick[ps2_pad_script::kStickLX], static_cast<uint8_t>(191u), "earlier entry keeps its other axis");
+
+            const auto after = ps2_pad_script::stateAt(script, 62.5);
+            t.Equals(after.stickMask, static_cast<uint8_t>(0u), "stick released after the hold");
+        });
+
+        tc.Run("pad script skips unknown inputs", [](TestCase &t)
+               {
+            std::ostringstream errors;
+            const auto script = ps2_pad_script::parse("60ross:250,61:cross+lz=1", &errors);
+            t.Equals(script.size(), static_cast<size_t>(1), "only the entry with a valid input is kept");
+            t.Equals(script[0].buttons, kPadBtnCross, "valid button kept");
+            t.Equals(script[0].stickMask, static_cast<uint8_t>(0u), "unknown axis ignored");
+            t.IsTrue(errors.str().find("'lz=1'") != std::string::npos, "unknown axis reported");
         });
     });
 }
