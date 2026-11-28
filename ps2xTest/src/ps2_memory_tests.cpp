@@ -2087,6 +2087,46 @@ void register_ps2_memory_tests()
             t.Equals(mem.readIORegister(kVif1Ch + 0x20u), 0u, "VIF1 QWC should be cleared after drain");
         });
 
+        tc.Run("VIF1 DMA chain longer than 4096 tags is delivered whole", [](TestCase &t)
+        {
+            // LCS's frame chain exceeds 4096 tags once world sectors render; the tail (vehicles, peds,
+            // post-processing) must not be dropped.
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+
+            constexpr uint32_t kVif1Ch = 0x10009000u;
+            constexpr uint32_t kChain = 0x00100000u;
+            constexpr uint32_t kCntTags = 5000u;
+
+            uint8_t *rdram = mem.getRDRAM();
+            const uint32_t directCmd = makeVifCmd(0x50u, 0u, 1u);
+            for (uint32_t i = 0; i <= kCntTags; ++i)
+            {
+                const uint32_t tagAddr = kChain + i * 32u;
+                const uint64_t tag = makeDmaTag(1u, i == kCntTags ? 7u : 1u, 0u, false); // CNT..., then END
+                std::memcpy(rdram + tagAddr, &tag, sizeof(tag));
+                std::memset(rdram + tagAddr + 8u, 0, 4u);
+                std::memcpy(rdram + tagAddr + 12u, &directCmd, sizeof(directCmd));
+                std::memset(rdram + tagAddr + 16u, static_cast<int>(i & 0xFFu), 16u);
+            }
+
+            size_t packets = 0;
+            uint8_t lastByte = 0;
+            mem.setGifPacketCallback([&](const uint8_t *data, uint32_t sizeBytes)
+            {
+                ++packets;
+                if (sizeBytes != 0u)
+                    lastByte = data[sizeBytes - 1u];
+            });
+
+            t.IsTrue(mem.writeIORegister(kVif1Ch + 0x30u, kChain), "write VIF1 TADR should succeed");
+            t.IsTrue(mem.writeIORegister(kVif1Ch + 0x00u, 0x144u), "write VIF1 CHCR STR|CHAIN|TTE should succeed");
+            mem.processPendingTransfers();
+
+            t.Equals(packets, static_cast<size_t>(kCntTags + 1u), "every DIRECT packet in the chain should reach the GIF");
+            t.Equals(lastByte, static_cast<uint8_t>(kCntTags & 0xFFu), "the END tag's packet should be delivered last");
+        });
+
         tc.Run("VIF1 DMA chain preserves compact tag high bytes for DIRECT packets", [](TestCase &t)
         {
             PS2Memory mem;
