@@ -560,6 +560,38 @@ void register_ps2_memory_tests()
             t.Equals(sw, 0x00008001u, "zero-extend w");
         });
 
+        tc.Run("VIF UNPACK V4-5 expands RGBA5551 to 8-bit channels", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+            std::memset(mem.getVU1Data(), 0, PS2_VU1_DATA_SIZE);
+
+            // UNPACK V4-5 (opcode 0x6F), num=2, addr=0. LCS sends world vertex colours this way.
+            // v0: R=31 G=0 B=16 A=1; v1: R=1 G=31 B=0 A=0.
+            const uint16_t colours[2] = {static_cast<uint16_t>(31u | (0u << 5) | (16u << 10) | (1u << 15)),
+                                         static_cast<uint16_t>(1u | (31u << 5))};
+            std::vector<uint8_t> packet;
+            appendU32(packet, makeVifCmd(0x6Fu, 2u, 0x0000u));
+            for (uint16_t c : colours)
+            {
+                const size_t pos = packet.size();
+                packet.resize(pos + sizeof(uint16_t));
+                std::memcpy(packet.data() + pos, &c, sizeof(uint16_t));
+            }
+            mem.processVIF1Data(packet.data(), static_cast<uint32_t>(packet.size()));
+
+            uint32_t v[8] = {};
+            std::memcpy(v, mem.getVU1Data(), sizeof(v));
+            t.Equals(v[0], 0xF8u, "R 31 should become 0xF8");
+            t.Equals(v[1], 0x00u, "G 0 should stay 0");
+            t.Equals(v[2], 0x80u, "B 16 should become 0x80");
+            t.Equals(v[3], 0x80u, "a set alpha bit should become 0x80");
+            t.Equals(v[4], 0x08u, "R 1 should become 0x08");
+            t.Equals(v[5], 0xF8u, "G 31 should become 0xF8");
+            t.Equals(v[6], 0x00u, "B 0 should stay 0");
+            t.Equals(v[7], 0x00u, "a clear alpha bit should stay 0");
+        });
+
         tc.Run("VIF UNPACK bit15 adds TOPS to destination address", [](TestCase &t)
         {
             PS2Memory mem;
