@@ -807,7 +807,14 @@ namespace
 
         uint64_t nextU64()
         {
-            // O32 ABI aligns 64-bit variadic values on even 32-bit slots.
+            // EE EABI argument registers are 64 bits wide: a 64-bit variadic value (a double from
+            // __extendsfdf2, a long long) occupies one whole register.
+            if (m_slotIndex < 8u)
+            {
+                const int reg = 4 + static_cast<int>(m_slotIndex++);
+                return static_cast<uint64_t>(_mm_extract_epi64(m_ctx->r[reg], 0));
+            }
+            // Stack slots keep the paired 32-bit layout.
             if ((m_slotIndex & 1u) != 0u)
             {
                 ++m_slotIndex;

@@ -995,6 +995,38 @@ void register_ps2_runtime_expansion_tests()
                      "sprintf should return the rendered length");
         });
 
+        tc.Run("sprintf reads a double vararg from one 64-bit argument register", [](TestCase &t)
+        {
+            PS2Runtime runtime;
+            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
+            R5900Context ctx{};
+
+            constexpr uint32_t kDestAddr = 0x00002000u;
+            constexpr uint32_t kFormatAddr = 0x00002100u;
+            constexpr char kFormat[] = "{%f, %f} %d";
+
+            // EE GCC promotes float varargs through __extendsfdf2 and passes each double in a
+            // single 64-bit GPR, with no even-slot alignment.
+            auto setDouble = [&](int reg, double value)
+            {
+                uint64_t bits = 0;
+                std::memcpy(&bits, &value, sizeof(bits));
+                ctx.r[reg] = _mm_set_epi64x(0, static_cast<long long>(bits));
+            };
+            std::memcpy(rdram.data() + kFormatAddr, kFormat, sizeof(kFormat));
+            setRegU32(ctx, 4, kDestAddr);
+            setRegU32(ctx, 5, kFormatAddr);
+            setDouble(6, 1027.5);  // a2
+            setDouble(7, -312.25); // a3
+            setRegU32(ctx, 8, 7u); // t0
+
+            ps2_stubs::sprintf(rdram.data(), &ctx, &runtime);
+
+            const std::string rendered(reinterpret_cast<const char *>(rdram.data() + kDestAddr));
+            t.Equals(rendered, std::string("{1027.500000, -312.250000} 7"),
+                     "sprintf should take each double from a whole register and the next int from t0");
+        });
+
         tc.Run("rand follows newlib's 31-bit LCG", [](TestCase &t)
         {
             PS2Runtime runtime;
