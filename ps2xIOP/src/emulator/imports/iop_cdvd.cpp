@@ -288,6 +288,8 @@ namespace ps2x::iop::detail
 
             case 8: // sceCdGetError
                 cpu.gpr[2] = lastError;
+                if (lastError != kCdvdErrorNone)
+                    std::cerr << "[cdvd] sceCdGetError -> 0x" << std::hex << lastError << std::dec << std::endl;
                 return true;
 
             case 10: // sceCdSearchFile
@@ -754,6 +756,7 @@ namespace ps2x::iop::detail
             const uint64_t byteCount64 = static_cast<uint64_t>(sectors) * kSectorSize;
             if (byteCount64 > IopMemory::RamSize || !memory.ownsRamRange(destination, static_cast<size_t>(byteCount64)))
             {
+                reportReadFailure(lsn, sectors, destination, "destination is not IOP RAM");
                 lastError = kCdvdErrorRead;
                 return false;
             }
@@ -793,11 +796,22 @@ namespace ps2x::iop::detail
 
             if (!read || !memory.writeRam(destination, bytes.data(), bytes.size()))
             {
+                reportReadFailure(lsn, sectors, destination, read ? "IOP RAM write failed" : "sectors past the end of the disc or unreadable");
                 lastError = kCdvdErrorRead;
                 return false;
             }
             lastError = kCdvdErrorNone;
             return true;
+        }
+
+        // A failed read is a disc error to the game; it should not happen with a good dump.
+        void reportReadFailure(uint32_t lsn, uint32_t sectors, uint32_t destination, const char *why)
+        {
+            static uint32_t reported = 0u;
+            if (reported++ >= 50u)
+                return;
+            std::cerr << "[cdvd] read of " << sectors << " sector(s) at lsn " << lsn << " to 0x" << std::hex << destination
+                      << std::dec << " failed: " << why << " (volume has " << volumeSectors << " sectors)" << std::endl;
         }
 
         IopHost &host;
