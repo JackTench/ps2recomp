@@ -4,6 +4,11 @@ option(PS2X_ENABLE_LTO "Link Release targets with interprocedural optimization" 
 
 check_ipo_supported(RESULT IPO_SUPPORTED OUTPUT IPO_ERROR)
 
+find_program(PS2X_LLD_PROGRAM NAMES ld.lld)
+# "all" = every hardware thread. ThinLTO jobs on large generated code are memory-hungry; lower this
+# on machines short of memory.
+set(PS2X_THINLTO_JOBS "all" CACHE STRING "ThinLTO backend jobs for lld (number or 'all')")
+
 function(EnableFastReleaseMode TargetName)
     message("> Enabling optimization for: ${TargetName}")
     if(MSVC)
@@ -43,6 +48,18 @@ function(EnableFastReleaseMode TargetName)
 
     if(IPO_SUPPORTED)
         set_property(TARGET ${TargetName} PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+        # With clang + lld: ThinLTO on every hardware thread (the default is one per physical
+        # core) and a cache, so a relink re-optimises only the modules that changed.
+        if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT MSVC AND PS2X_LLD_PROGRAM)
+            get_target_property(_ps2x_type ${TargetName} TYPE)
+            if(_ps2x_type STREQUAL "EXECUTABLE" OR _ps2x_type STREQUAL "SHARED_LIBRARY")
+                target_link_options(${TargetName} PRIVATE
+                    $<$<CONFIG:Release,RelWithDebInfo>:-fuse-ld=lld>
+                    $<$<CONFIG:Release,RelWithDebInfo>:LINKER:--thinlto-jobs=${PS2X_THINLTO_JOBS}>
+                    $<$<CONFIG:Release,RelWithDebInfo>:LINKER:--thinlto-cache-dir=${CMAKE_BINARY_DIR}/thinlto-cache>
+                )
+            endif()
+        endif()
     else()
         message(WARNING "Interprocedural optimization not supported: ${ipo_error}")
     endif()
