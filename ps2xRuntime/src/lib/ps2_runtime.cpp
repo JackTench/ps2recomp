@@ -6,6 +6,7 @@
 #include "ps2_runtime_macros.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_cpu_backend.h"
+#include "runtime/gs/gs_vulkan_backend.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_control.h"
 #include "ThreadNaming.h"
@@ -2579,6 +2580,18 @@ void PS2Runtime::run()
             backend->SetDisplayRegisters(&m_memory.gs());
             m_gs.setRasterBackend(std::move(backend));
         }
+    }
+
+    // PS2X_GS=vulkan: rasterize on the GPU (falls back to the CPU renderer if the GPU cannot).
+    if (const char *gsSetting = std::getenv("PS2X_GS");
+        gsSetting && (std::strcmp(gsSetting, "vulkan") == 0 || std::strcmp(gsSetting, "vk") == 0))
+    {
+        auto backend = std::make_unique<GSVulkanBackend>();
+        std::string error;
+        if (backend->Create(error))
+            m_gs.setRasterBackend(std::move(backend));
+        else
+            std::cerr << "[gs-vk] GPU rasterizer unavailable (" << error << "); using the CPU renderer" << std::endl;
     }
 
     std::thread gameThread([&]()

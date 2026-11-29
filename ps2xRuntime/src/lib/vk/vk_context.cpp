@@ -211,6 +211,84 @@ namespace ps2vk
         return true;
     }
 
+    bool Context::createComputeDevice(std::string &error)
+    {
+        uint32_t count = 0;
+        vkEnumeratePhysicalDevices(instance, &count, nullptr);
+        std::vector<VkPhysicalDevice> devices(count);
+        vkEnumeratePhysicalDevices(instance, &count, devices.data());
+
+        int bestScore = -1;
+        uint32_t bestFamily = 0;
+        VkPhysicalDevice best = VK_NULL_HANDLE;
+        const char *pick = std::getenv("PS2X_VK_DEVICE");
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            VkPhysicalDeviceProperties props;
+            vkGetPhysicalDeviceProperties(devices[i], &props);
+            if (props.apiVersion < VK_API_VERSION_1_1)
+                continue;
+            uint32_t familyCount = 0;
+            vkGetPhysicalDeviceQueueFamilyProperties(devices[i], &familyCount, nullptr);
+            std::vector<VkQueueFamilyProperties> families(familyCount);
+            vkGetPhysicalDeviceQueueFamilyProperties(devices[i], &familyCount, families.data());
+            for (uint32_t f = 0; f < familyCount; ++f)
+            {
+                if ((families[f].queueFlags & VK_QUEUE_COMPUTE_BIT) == 0u)
+                    continue;
+                int score = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU     ? 3
+                            : props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2
+                                                                                         : 1;
+                if (pick && static_cast<uint32_t>(std::atoi(pick)) == i)
+                    score = 100;
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    best = devices[i];
+                    bestFamily = f;
+                }
+                break;
+            }
+        }
+        if (best == VK_NULL_HANDLE)
+        {
+            error = "no GPU with Vulkan 1.1 and a compute queue";
+            return false;
+        }
+
+        physicalDevice = best;
+        queueFamily = bestFamily;
+        vkGetPhysicalDeviceProperties(physicalDevice, &properties);
+        vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memoryProperties);
+        apiVersion = std::min(apiVersion, properties.apiVersion);
+        VkPhysicalDeviceFeatures supported{};
+        vkGetPhysicalDeviceFeatures(physicalDevice, &supported);
+
+        const float priority = 1.0f;
+        VkDeviceQueueCreateInfo queueInfo{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+        queueInfo.queueFamilyIndex = queueFamily;
+        queueInfo.queueCount = 1;
+        queueInfo.pQueuePriorities = &priority;
+        VkPhysicalDeviceFeatures features{};
+        features.shaderFloat64 = supported.shaderFloat64;
+        features.shaderInt64 = supported.shaderInt64;
+        shaderFloat64 = supported.shaderFloat64 == VK_TRUE;
+
+        VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+        info.queueCreateInfoCount = 1;
+        info.pQueueCreateInfos = &queueInfo;
+        info.pEnabledFeatures = &features;
+        if (VkResult r = vkCreateDevice(physicalDevice, &info, nullptr, &device); r != VK_SUCCESS)
+        {
+            error = std::string("vkCreateDevice: ") + resultName(r);
+            return false;
+        }
+        vkGetDeviceQueue(device, queueFamily, 0, &queue);
+        std::cerr << "[vulkan] compute: " << properties.deviceName << (shaderFloat64 ? ", fp64" : ", no fp64")
+                  << (validation ? ", validation on" : "") << std::endl;
+        return true;
+    }
+
     void Context::destroy()
     {
         if (device)

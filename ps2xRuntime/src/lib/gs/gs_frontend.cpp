@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cfenv>
 #include <iostream>
 #include <sstream>
 
@@ -638,8 +639,31 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
     return true;
 }
 
+namespace
+{
+    // The GS computes with round-to-nearest. VU microprograms run with round-toward-zero (PS2 FMAC
+    // rounding) and XGKICK delivers packets from inside them, so without this every primitive a VU
+    // kicked was set up and partly rasterized truncating, and differently from the ones rasterized
+    // on the renderer's own threads.
+    struct GsRoundingScope
+    {
+        int previous = std::fegetround();
+        GsRoundingScope()
+        {
+            if (previous != FE_TONEAREST)
+                std::fesetround(FE_TONEAREST);
+        }
+        ~GsRoundingScope()
+        {
+            if (previous != FE_TONEAREST && previous != -1)
+                std::fesetround(previous);
+        }
+    };
+}
+
 void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 {
+    GsRoundingScope rounding;
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     if (!data || sizeBytes < 16 || !m_backend)
         return;
@@ -1062,6 +1086,7 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
 
 void GS::writeRegister(uint8_t regAddr, uint64_t value)
 {
+    GsRoundingScope rounding;
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     writeRegisterUnlocked(regAddr, value);
 }
@@ -1610,6 +1635,7 @@ void GS::vertexKick(bool drawing)
 
 void GS::processImageData(const uint8_t *data, uint32_t sizeBytes)
 {
+    GsRoundingScope rounding;
     if (m_backend)
         m_backend->UploadImage(data, sizeBytes);
 }

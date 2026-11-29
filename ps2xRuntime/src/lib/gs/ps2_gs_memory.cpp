@@ -198,8 +198,8 @@ namespace GSMem
     C16SPageLookupTable PageTableC16S{ };
     Z16PageLookupTable  PageTableZ16{ };
     Z16SPageLookupTable PageTableZ16S{ };
-    static P8PageLookupTable   PageTableP8{ };
-    static P4PageLookupTable   PageTableP4{ };
+    P8PageLookupTable   PageTableP8{ };
+    P4PageLookupTable   PageTableP4{ };
 
     void InitLookupTables()
     {

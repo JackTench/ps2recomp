@@ -1,0 +1,26 @@
+#version 450
+// Arithmetic self-test for gs_raster.comp (PS2X_GS_SELFTEST=1): the GPU must reproduce the CPU's
+// IEEE float results bit for bit. Each invocation reads (a, b, c) and writes the results of the
+// operations the rasterizer relies on; GSVulkanBackend compares them with the CPU's.
+#extension GL_ARB_gpu_shader_fp64 : require
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer In { vec4 inputs[]; };
+layout(std430, binding = 1) writeonly buffer Out { uvec4 outputs[]; };
+
+float divf(float a, float b) { return float(double(a) / double(b)); }
+
+int lroundf(float v)
+{
+    precise float t = trunc(v);
+    precise float d = abs(v - t);
+    return int(t) + (d >= 0.5 ? (v < 0.0 ? -1 : 1) : 0);
+}
+
+void main()
+{
+    const uint i = gl_GlobalInvocationID.x;
+    const vec4 v = inputs[i];
+    precise float madd = v.x * v.y + v.z;          // must not be fused
+    precise float lerp = v.z + (v.w - v.z) * v.x;  // lerpChannel's shape
+    outputs[i] = uvec4(floatBitsToUint(divf(v.x, v.y)), floatBitsToUint(madd), floatBitsToUint(lerp), uint(lroundf(v.w * 3.0)));
+}

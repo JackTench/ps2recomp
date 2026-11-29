@@ -248,6 +248,7 @@ add_library(ps2_runtime STATIC
     src/lib/gs/ps2_gs_memory.cpp
     src/lib/gs/gs_frontend.cpp
     src/lib/gs/gs_cpu_backend.cpp
+    src/lib/gs/gs_vulkan_backend.cpp
     src/lib/ps2_iop_host.cpp
     src/lib/ps2_memory.cpp
     src/lib/ps2_ipu.cpp
@@ -300,6 +301,31 @@ endif()
 target_compile_definitions(ps2_runtime PRIVATE
     PS2X_HAS_FFMPEG=$<BOOL:${PS2X_ENABLE_FFMPEG}>
 )
+
+# GS compute shaders: compiled to SPIR-V at build time and embedded as C initializer lists.
+find_program(PS2X_GLSLC glslc HINTS ENV VULKAN_SDK PATH_SUFFIXES bin REQUIRED)
+set(PS2X_SHADER_OUT "${CMAKE_CURRENT_BINARY_DIR}/shaders")
+file(MAKE_DIRECTORY "${PS2X_SHADER_OUT}")
+set(PS2X_GS_SHADERS gs_raster.comp gs_selftest.comp)
+set(PS2X_GS_SHADER_OUTPUTS "")
+foreach(shader ${PS2X_GS_SHADERS})
+    set(source "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/shaders/${shader}")
+    set(output "${PS2X_SHADER_OUT}/${shader}.inc")
+    add_custom_command(OUTPUT "${output}"
+        COMMAND "${PS2X_GLSLC}" --target-env=vulkan1.1 -O -mfmt=c -o "${output}" "${source}"
+        DEPENDS "${source}"
+        COMMENT "glslc ${shader}"
+        VERBATIM)
+    list(APPEND PS2X_GS_SHADER_OUTPUTS "${output}")
+endforeach()
+add_custom_target(ps2x_gs_shaders DEPENDS ${PS2X_GS_SHADER_OUTPUTS})
+add_dependencies(ps2_runtime ps2x_gs_shaders)
+target_include_directories(ps2_runtime PRIVATE "${PS2X_SHADER_OUT}")
+set_source_files_properties(src/lib/gs/gs_vulkan_backend.cpp PROPERTIES OBJECT_DEPENDS "${PS2X_GS_SHADER_OUTPUTS}")
+# The CPU rasterizer is the reference the GPU one reproduces exactly: no fused multiply-adds, so both
+# round each operation the same way (and the CPU result no longer depends on the host's -march).
+set_source_files_properties(src/lib/gs/gs_cpu_backend.cpp src/lib/gs/gs_vulkan_backend.cpp PROPERTIES COMPILE_OPTIONS
+    "$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-ffp-contract=off>")
 
 file(GLOB_RECURSE KERNEL_SRC_FILES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/Kernel/*.cpp"

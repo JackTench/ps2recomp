@@ -681,6 +681,21 @@ namespace
     }
 }
 
+// PS2X_GS_DEBUG_PIXEL=x,y logs every stage of every write to that pixel (the CPU half of
+// GSVulkanBackend's probe of the same name, for comparing the two renderers).
+static int gsDebugX()
+{
+    static const int v = []() { const char *e = std::getenv("PS2X_GS_DEBUG_PIXEL"); return e ? std::atoi(e) : -1; }();
+    return v;
+}
+static int gsDebugY()
+{
+    static const int v = []() { const char *e = std::getenv("PS2X_GS_DEBUG_PIXEL"); const char *c = e ? std::strchr(e, ',') : nullptr; return c ? std::atoi(c + 1) : -1; }();
+    return v;
+}
+static bool gsDebugPixel(int x, int y) { return x == gsDebugX() && y == gsDebugY(); }
+static thread_local bool t_gsDebugSample = false;
+
 GSCpuBackend::GSCpuBackend()
 {
     using namespace GSMem;
@@ -2474,6 +2489,8 @@ __attribute__((always_inline)) inline bool GSCpuBackend::WritePixelFor(const Pix
     const auto &ctx = state.context;
     if (x < ctx.scissor.x0 || x > ctx.scissor.x1 || y < ctx.scissor.y0 || y > ctx.scissor.y1)
         return false;
+    if (gsDebugPixel(x, y))
+        std::fprintf(stderr, "[gs-dbg cpu] pixel src=%02x%02x%02x%02x z=%08x\n", a, b, g, r, static_cast<unsigned>(z));
 
     if (pipe.fge)
     {
@@ -2666,6 +2683,8 @@ __attribute__((always_inline)) inline bool GSCpuBackend::WritePixelFor(const Pix
                 framePixel = m_vram + frameOffset();
             if (pipe.undo)
                 RecordUndo(pipe, framePixel, x, y);
+            if (gsDebugPixel(x, y))
+                std::fprintf(stderr, "[gs-dbg cpu]   fb=%08x -> %08x\n", rawFramebufferPixel, pixel);
             writeTarget(fpsm, framePixel, pixel);
         }
         else
@@ -2899,6 +2918,8 @@ uint32_t GSCpuBackend::WriteSpanFor(const PixelPipeline &pipe, int y, SpanPixels
             uint8_t *framePixel = m_vram + frameOff[i];
             if (pipe.undo)
                 RecordUndo(pipe, framePixel, x, y);
+            if (gsDebugPixel(x, y))
+                std::fprintf(stderr, "[gs-dbg cpu]   span src=%02x%02x%02x%02x fb=%08x -> %08x\n", span.a[i], span.b[i], span.g[i], span.r[i], frameRaw[i], pixel);
             writeTarget(fpsm, framePixel, pixel);
         }
         if (writeDepth && !ctx.zbuf.zmask)
@@ -2990,6 +3011,12 @@ uint32_t GSCpuBackend::LookupCLUT(const GSDrawState &state,
     }
 
     return 0xFFFF00FFu;
+}
+
+void GSCpuBackend::ExpandClutTo(const GSDrawState &state, uint32_t *rgba)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    ExpandClut(state, rgba);
 }
 
 void GSCpuBackend::ExpandClut(const GSDrawState &state, uint32_t *rgba)
@@ -3139,6 +3166,9 @@ uint32_t GSCpuBackend::SampleTextureAxes(const TextureSampler &sampler, const Te
     const uint32_t c10 = ConvertTexel(sampler, quad[1]);
     const uint32_t c01 = ConvertTexel(sampler, quad[2]);
     const uint32_t c11 = ConvertTexel(sampler, quad[3]);
+    if (t_gsDebugSample)
+        std::fprintf(stderr, "[gs-dbg cpu]   quad u=%d,%d,%a v=%d,%d,%a raw=%x %x %x %x rgba=%08x %08x %08x %08x\n", u.c0, u.c1, fx, v.c0, v.c1, fy,
+                     quad[0], quad[1], quad[2], quad[3], c00, c10, c01, c11);
     if (fx >= 0.0f && fx <= 1.0f && fy >= 0.0f && fy <= 1.0f)
         return lerpTexels(c00, c10, c01, c11, fx, fy);
 
@@ -3537,6 +3567,9 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch, const RasterConte
                     }
                     axesU[i] = PrepareTextureAxis(texUf, sampler.texW, sampler.wrapU, sampler.minU, sampler.maxU, sampler.linear);
                     axesV[i] = PrepareTextureAxis(texVf, sampler.texH, sampler.wrapV, sampler.minV, sampler.maxV, sampler.linear);
+                    if (gsDebugPixel(xs[i], y))
+                        std::fprintf(stderr, "[gs-dbg cpu] tri w=%a %a %a tex=%a,%a u=%d,%d,%a v=%d,%d,%a\n", w0, w1, w2, texUf, texVf,
+                                     axesU[i].c0, axesU[i].c1, axesU[i].frac, axesV[i].c0, axesV[i].c1, axesV[i].frac);
                 }
                 for (int i = 0; i < count; ++i)
                 {
@@ -3571,6 +3604,8 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch, const RasterConte
                         a = v2.a;
                     }
                     const uint32_t texel = texels[i];
+                    if (gsDebugPixel(xs[i], y))
+                        std::fprintf(stderr, "[gs-dbg cpu]   shade=%02x%02x%02x%02x texel=%08x z=%.17g\n", a, b, g, r, texel, z);
                     const TextureCombineResult color = combineTexture(ctx.tex0, r, g, b, a,
                                                                       static_cast<uint8_t>(texel & 0xFF), static_cast<uint8_t>((texel >> 8) & 0xFF),
                                                                       static_cast<uint8_t>((texel >> 16) & 0xFF), static_cast<uint8_t>((texel >> 24) & 0xFF));
@@ -3654,8 +3689,12 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch, const RasterConte
                 }
 
                 raster.beginSample(y, x);
+                t_gsDebugSample = gsDebugPixel(x, y);
                 uint32_t texel = SampleTexture(sampler, is, it, iq, iu, iv);
+                t_gsDebugSample = false;
                 raster.sampled(y, x);
+                if (gsDebugPixel(x, y))
+                    std::fprintf(stderr, "[gs-dbg cpu] tri(scalar) w=%a %a %a s=%a t=%a q=%a shade=%02x%02x%02x%02x texel=%08x\n", w0, w1, w2, is, it, iq, a, b, g, r, texel);
 
                 uint8_t tr = static_cast<uint8_t>(texel & 0xFF);
                 uint8_t tg = static_cast<uint8_t>((texel >> 8) & 0xFF);

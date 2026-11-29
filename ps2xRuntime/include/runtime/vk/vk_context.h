@@ -36,6 +36,10 @@ namespace ps2vk
         // Picks a GPU with a graphics queue that can present to `surface` (discrete first) and
         // creates the device.
         bool createDevice(VkSurfaceKHR surface, std::string &error);
+        // A device for compute work only (no window): the GPU with a compute queue (discrete first,
+        // PS2X_VK_DEVICE picks one), with shaderFloat64 enabled where the GPU has it.
+        bool createComputeDevice(std::string &error);
+        bool shaderFloat64 = false;
         void destroy();
 
         // A memory type among `typeBits` with all of `required`, or UINT32_MAX.
