@@ -34,99 +34,61 @@ endif()
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/ReleaseMode.cmake")
 
-set(PS2X_IS_VITA OFF)
-
-if((CMAKE_C_COMPILER MATCHES "arm-vita-eabi") OR
-    (CMAKE_CXX_COMPILER MATCHES "arm-vita-eabi"))
-    set(PS2X_IS_VITA ON)
-endif()
-
 set(PS2X_IS_ANDROID OFF)
 
 if(ANDROID)
     set(PS2X_IS_ANDROID ON)
 endif()
 
-option(PS2X_VITA_CREATE_PACKAGE "Create Vita eboot/vpk targets" ON)
-set(PS2X_VITA_APP_NAME "PS2 Retro X" CACHE STRING "Display name for the Vita bubble")
-set(PS2X_VITA_TITLEID "RANJ00001" CACHE STRING "9-character Vita title id")
-set(PS2X_VITA_VERSION "01.00" CACHE STRING "Vita app version")
 set(PS2X_DEFAULT_BOOT_ELF "" CACHE STRING "Guest ELF path passed directly to main() when argv is unavailable")
 
-if(PS2X_IS_VITA)
-    if(NOT DEFINED ENV{VITASDK})
-        message(FATAL_ERROR "VITASDK is not defined. Configure inside the VitaSDK environment or pass the Vita toolchain file.")
-    endif()
+include(FetchContent)
+set(FETCHCONTENT_QUIET FALSE)
 
-    set(PS2X_VITASDK "$ENV{VITASDK}")
-
-    if(NOT EXISTS "${PS2X_VITASDK}/share/vita.cmake")
-        message(FATAL_ERROR "Could not find vita.cmake under ${PS2X_VITASDK}/share.")
-    endif()
-
-    include("${PS2X_VITASDK}/share/vita.cmake" REQUIRED)
-else()
-    include(FetchContent)
-    set(FETCHCONTENT_QUIET FALSE)
-    set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-    set(BUILD_GAMES OFF CACHE BOOL "" FORCE)
-
-    if(PS2X_IS_ANDROID)
-        set(PLATFORM "Android" CACHE STRING "" FORCE)
-    endif()
-
+# Host: SDL3 (window, input, audio) and Vulkan (presentation and GS rendering). A system SDL3 is
+# used when there is one; otherwise it is built from source.
+find_package(SDL3 CONFIG QUIET)
+if(NOT SDL3_FOUND)
+    message(STATUS "SDL3 not found; fetching it")
+    set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+    set(SDL_STATIC ON CACHE BOOL "" FORCE)
+    set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
     FetchContent_Declare(
-        raylib
-        GIT_REPOSITORY "https://github.com/raysan5/raylib.git"
-        GIT_TAG "5.5" # we will migrate to 4.2.0 later, trust me it will be better
-        GIT_PROGRESS TRUE
+        SDL3
+        GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
+        GIT_TAG "release-3.2.0"
+        GIT_SHALLOW TRUE
     )
-    FetchContent_MakeAvailable(raylib)
+    FetchContent_MakeAvailable(SDL3)
+endif()
+find_package(Vulkan REQUIRED)
 
-    if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_ANDROID)
-        FetchContent_Declare(
-            imgui
-            GIT_REPOSITORY https://github.com/ocornut/imgui.git
-            GIT_TAG "v1.92.7-docking"
-            GIT_SHALLOW TRUE
-        )
-        FetchContent_GetProperties(imgui)
+if(PS2X_ENABLE_DEBUG_UI)
+    FetchContent_Declare(
+        imgui
+        GIT_REPOSITORY https://github.com/ocornut/imgui.git
+        GIT_TAG "v1.92.7-docking"
+        GIT_SHALLOW TRUE
+    )
+    FetchContent_GetProperties(imgui)
 
-        if(NOT imgui_POPULATED)
-            FetchContent_Populate(imgui)
-        endif()
-
-        set(PS2X_IMGUI_SOURCE_DIR "${imgui_SOURCE_DIR}")
-
-        add_library(imgui STATIC
-            "${PS2X_IMGUI_SOURCE_DIR}/imgui.cpp"
-            "${PS2X_IMGUI_SOURCE_DIR}/imgui_draw.cpp"
-            "${PS2X_IMGUI_SOURCE_DIR}/imgui_tables.cpp"
-            "${PS2X_IMGUI_SOURCE_DIR}/imgui_widgets.cpp"
-            "${PS2X_IMGUI_SOURCE_DIR}/imgui_demo.cpp"
-        )
-        target_include_directories(imgui PUBLIC "${PS2X_IMGUI_SOURCE_DIR}")
-
-        FetchContent_Declare(
-            rlImGui
-            GIT_REPOSITORY https://github.com/raylib-extras/rlImGui.git
-            GIT_TAG "Raylib_5_5"
-            GIT_SHALLOW TRUE
-        )
-        FetchContent_GetProperties(rlImGui)
-
-        if(NOT rlimgui_POPULATED)
-            FetchContent_Populate(rlImGui)
-        endif()
-
-        set(PS2X_RLIMGUI_SOURCE_DIR "${rlimgui_SOURCE_DIR}")
-
-        add_library(rlImGui STATIC
-            "${PS2X_RLIMGUI_SOURCE_DIR}/rlImGui.cpp"
-        )
-        target_include_directories(rlImGui PUBLIC "${PS2X_RLIMGUI_SOURCE_DIR}")
-        target_link_libraries(rlImGui PUBLIC raylib imgui)
+    if(NOT imgui_POPULATED)
+        FetchContent_Populate(imgui)
     endif()
+
+    set(PS2X_IMGUI_SOURCE_DIR "${imgui_SOURCE_DIR}")
+
+    add_library(imgui STATIC
+        "${PS2X_IMGUI_SOURCE_DIR}/imgui.cpp"
+        "${PS2X_IMGUI_SOURCE_DIR}/imgui_draw.cpp"
+        "${PS2X_IMGUI_SOURCE_DIR}/imgui_tables.cpp"
+        "${PS2X_IMGUI_SOURCE_DIR}/imgui_widgets.cpp"
+        "${PS2X_IMGUI_SOURCE_DIR}/imgui_demo.cpp"
+        "${PS2X_IMGUI_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp"
+        "${PS2X_IMGUI_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp"
+    )
+    target_include_directories(imgui PUBLIC "${PS2X_IMGUI_SOURCE_DIR}" "${PS2X_IMGUI_SOURCE_DIR}/backends")
+    target_link_libraries(imgui PUBLIC SDL3::SDL3 Vulkan::Vulkan)
 endif()
 
 add_library(ps2_host_backend INTERFACE)
@@ -139,107 +101,9 @@ if(PS2X_DEFAULT_BOOT_ELF)
     string(REPLACE "\"" "\\\"" PS2X_DEFAULT_BOOT_ELF_DEFINE "${PS2X_DEFAULT_BOOT_ELF_DEFINE}")
 endif()
 
-if(PS2X_IS_VITA)
-    set(PS2X_VITA_PREFIX "${PS2X_VITASDK}/arm-vita-eabi")
-    set(PS2X_VITA_EXTRA_INCLUDE_DIRS "" CACHE STRING "Extra include directories for Vita host dependencies")
-    set(PS2X_VITA_LIBRARY_DIR "${PS2X_VITA_PREFIX}/lib")
-    set(PS2X_VITA_REQUIRED_LIBRARY_NAMES
-        raylib
-        SDL2
-        OpenSLES
-        taihen_stub
-        SceAppMgr_stub
-        SceCtrl_stub
-        SceGxm_stub
-        SceCommonDialog_stub
-        SceLibKernel_stub
-        SceAudio_stub
-        SceTouch_stub
-        SceHid_stub
-        SceMotion_stub
-        SceSysmodule_stub
-        SceIofilemgr_stub
-        SceNetCtl_stub
-        SceNet_stub
-        SceDisplay_stub
-        SceAppUtil_stub
-        SceAudioIn_stub
-        ScePower_stub
-        SceProcessmgr_stub
-        SceIme_stub
-        libIMGEGL_stub_weak
-        libgpu_es4_ext_stub_weak
-        libGLESv2_stub_weak
-        libGL_stub_weak
-        libGLESv1_CM_stub_weak
-    )
-
-    set(PS2X_VITA_INCLUDE_DIRS
-        "${PS2X_VITA_PREFIX}/include"
-    )
-
-    foreach(PS2X_VITA_OPTIONAL_INCLUDE_DIR IN ITEMS
-        "${PS2X_VITA_PREFIX}/include/raylib"
-        "${PS2X_VITA_PREFIX}/include/SDL2")
-        if(EXISTS "${PS2X_VITA_OPTIONAL_INCLUDE_DIR}")
-            list(APPEND PS2X_VITA_INCLUDE_DIRS "${PS2X_VITA_OPTIONAL_INCLUDE_DIR}")
-        endif()
-    endforeach()
-
-    if(PS2X_VITA_EXTRA_INCLUDE_DIRS)
-        list(APPEND PS2X_VITA_INCLUDE_DIRS ${PS2X_VITA_EXTRA_INCLUDE_DIRS})
-    endif()
-
-    if(NOT EXISTS "${PS2X_VITA_PREFIX}/include/SDL2/SDL.h")
-        message(FATAL_ERROR
-            "Missing SDL2 headers under ${PS2X_VITA_PREFIX}/include/SDL2. "
-            "Quenom/raylib-5.5-vita requires SDL2 with PVR support installed into VitaSDK.")
-    endif()
-
-    if(NOT EXISTS "${PS2X_VITA_LIBRARY_DIR}")
-        message(FATAL_ERROR "Missing Vita library directory: ${PS2X_VITA_LIBRARY_DIR}")
-    endif()
-
-    function(ps2x_find_vita_library out_var library_name)
-        string(MAKE_C_IDENTIFIER "${library_name}" library_id)
-        set(cache_var "PS2X_VITA_LIB_${library_id}")
-
-        find_library(${cache_var}
-            NAMES "${library_name}" "${library_name}.a" "lib${library_name}.a"
-            PATHS "${PS2X_VITA_LIBRARY_DIR}"
-            NO_DEFAULT_PATH
-        )
-
-        if(NOT ${cache_var})
-            message(FATAL_ERROR
-                "Could not find Vita library '${library_name}' under ${PS2X_VITA_LIBRARY_DIR}. "
-                "Install Quenom/raylib-5.5-vita and its SDL2/PVR dependencies into VitaSDK first.")
-        endif()
-
-        set(${out_var} "${${cache_var}}" PARENT_SCOPE)
-    endfunction()
-
-    set(PS2X_VITA_RESOLVED_LIBRARIES "")
-
-    foreach(PS2X_VITA_LIBRARY_NAME IN LISTS PS2X_VITA_REQUIRED_LIBRARY_NAMES)
-        ps2x_find_vita_library(PS2X_VITA_LIBRARY_PATH "${PS2X_VITA_LIBRARY_NAME}")
-        list(APPEND PS2X_VITA_RESOLVED_LIBRARIES "${PS2X_VITA_LIBRARY_PATH}")
-    endforeach()
-
-    target_compile_definitions(ps2_host_backend INTERFACE PLATFORM_VITA)
-    target_include_directories(ps2_host_backend INTERFACE ${PS2X_VITA_INCLUDE_DIRS})
-    target_link_libraries(ps2_host_backend INTERFACE
-        ${PS2X_VITA_RESOLVED_LIBRARIES}
-        m
-        c
-        pthread
-    )
-else()
-    target_link_libraries(ps2_host_backend INTERFACE raylib)
-
-    if(PS2X_IS_ANDROID)
-        target_link_libraries(ps2_host_backend INTERFACE log android)
-    endif()
+target_link_libraries(ps2_host_backend INTERFACE SDL3::SDL3 Vulkan::Vulkan)
+if(PS2X_IS_ANDROID)
+    target_link_libraries(ps2_host_backend INTERFACE log android)
 endif()
 
 if(PS2X_IS_ANDROID)
@@ -397,6 +261,9 @@ add_library(ps2_runtime STATIC
     src/lib/vu/ps2_vu1_upper.cpp
     src/lib/vu/ps2_vu1_lower.cpp
     src/lib/vu/ps2_vu_micro.cpp
+    src/lib/host/host_common.cpp
+    src/lib/host/host_platform_sdl3.cpp
+    src/lib/vk/vk_context.cpp
     src/lib/games_database.cpp
 )
 
@@ -543,47 +410,18 @@ target_link_libraries(ps2EntryRunner
     ps2_runtime
 )
 
-if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
+if(PS2X_ENABLE_DEBUG_UI)
     target_sources(ps2EntryRunner PRIVATE
         src/lib/ps2_debug_panel.cpp
     )
-    target_link_libraries(ps2EntryRunner PRIVATE rlImGui imgui)
+    target_link_libraries(ps2EntryRunner PRIVATE imgui)
     target_compile_definitions(ps2EntryRunner PRIVATE PS2X_ENABLE_DEBUG_UI=1)
+    # The host platform creates the ImGui context and renders it.
+    target_link_libraries(ps2_runtime PUBLIC imgui)
+    target_compile_definitions(ps2_runtime PRIVATE PS2X_ENABLE_DEBUG_UI=1)
 endif()
 
 ps2x_stage_ffmpeg_runtime_dlls(ps2EntryRunner)
-
-if(PS2X_IS_VITA)
-    set(VITA_MKSFOEX_FLAGS "${VITA_MKSFOEX_FLAGS} -d PARENTAL_LEVEL=1") 
-    set(VITA_MKSFOEX_FLAGS "${VITA_MKSFOEX_FLAGS} -d ATTRIBUTE2=12")
-
-    if(PS2X_VITA_CREATE_PACKAGE)
-        set(PS2X_VITA_VPK_FILES "")
-
-        foreach(PS2X_VITA_MODULE IN ITEMS
-            libgpu_es4_ext.suprx
-            libIMGEGL.suprx
-            libGLESv2.suprx
-            libpvrPSP2_WSEGL.suprx
-            libGL.suprx)
-            set(PS2X_VITA_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/vita/module/${PS2X_VITA_MODULE}")
-
-            if(EXISTS "${PS2X_VITA_MODULE_PATH}")
-                list(APPEND PS2X_VITA_VPK_FILES FILE "${PS2X_VITA_MODULE_PATH}" "module/${PS2X_VITA_MODULE}")
-            else()
-                message(WARNING
-                    "Missing ${PS2X_VITA_MODULE_PATH}; the vpk will rely on ur0:data/external/ for it")
-            endif()
-        endforeach()
-
-        vita_create_self(eboot.bin ps2EntryRunner UNSAFE)
-        vita_create_vpk(ps2EntryRunner.vpk ${PS2X_VITA_TITLEID} eboot.bin
-            VERSION ${PS2X_VITA_VERSION}
-            NAME ${PS2X_VITA_APP_NAME}
-            ${PS2X_VITA_VPK_FILES}
-        )
-    endif()
-endif()
 
 if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
     EnableFastReleaseMode(ps2_runtime)
@@ -601,21 +439,6 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebI
             )
         endif()
     endif()
-endif()
-
-# Work around WinAPI vs raylib symbol clash for CloseWindow on x64
-if(MSVC)
-    target_link_options(ps2EntryRunner PRIVATE "/FORCE:MULTIPLE")
-endif()
-
-# Vita: Work around for GCC 10's LTO plugin
-if(PS2X_IS_VITA)
-    target_link_options(ps2EntryRunner PRIVATE "-Wl,--allow-multiple-definition")
-    target_sources(ps2EntryRunner PRIVATE src/lib/ps2_vita_runtime.cpp)
-    set_source_files_properties(src/lib/ps2_vita_runtime.cpp PROPERTIES
-        SKIP_UNITY_BUILD_INCLUSION TRUE
-        COMPILE_OPTIONS "-fno-lto"
-    )
 endif()
 
 if(PS2X_IS_ANDROID)

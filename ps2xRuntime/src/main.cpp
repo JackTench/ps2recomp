@@ -1,6 +1,6 @@
 #include "ps2_runtime.h"
 #include "games_database.h"
-#if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
+#if defined(PS2X_ENABLE_DEBUG_UI)
 #include "ps2_debug_panel.h"
 #endif
 
@@ -150,9 +150,6 @@ namespace
 #if defined(PS2X_DEFAULT_BOOT_ELF)
         std::cout << "Using default boot file" << std::endl;
         const std::filesystem::path configuredPath = std::filesystem::path(PS2X_DEFAULT_BOOT_ELF);
-#if defined(PLATFORM_VITA)
-        return configuredPath;
-#endif
         if (configuredPath.is_absolute())
         {
             return configuredPath;
@@ -182,20 +179,18 @@ int main(int argc, char *argv[])
         std::string windowTitle = "PS2-Recomp | ";
         const char *gameName = getGameName(normalizedId);
 
-#if !defined(PLATFORM_VITA)
         if (gameName)
         {
             windowTitle += std::string(gameName) + " | " + elfName;
         }
         else
-#endif
         {
             windowTitle += elfName;
         }
 
         PS2Runtime runtime;
-#if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
-        // This hook is to prevent leak rlimgui deps to recompiler etc
+#if defined(PS2X_ENABLE_DEBUG_UI)
+        // Hooked up here so the debug UI (ImGui) stays out of the recompiler and tests
         PS2DebugPanel debugPanel;
         runtime.setDebugUiCallbacks(
             [](PS2Runtime &rt, void *userData)

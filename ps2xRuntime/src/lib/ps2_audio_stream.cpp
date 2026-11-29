@@ -1,6 +1,8 @@
 #include "ps2_audio_stream.h"
 
-#include "ps2_host_backend.h"
+#include "runtime/host/host_platform.h"
+
+#include <SDL3/SDL.h>
 
 #include <algorithm>
 #include <atomic>
@@ -122,21 +124,22 @@ namespace
     constexpr size_t kTargetLatencyFrames = kSpu2SampleRate / 10u;
     constexpr size_t kMaxLatencyFrames = kSpu2SampleRate / 5u;
 
-    // raylib audio callbacks carry no user pointer.
+    // The ring feeding the host device (for the statistics below).
     std::atomic<Spu2FrameRing *> g_activeRing{nullptr};
 
-#if !defined(PLATFORM_VITA)
-    void fillHostAudio(void *buffer, unsigned int frames)
+    // SDL asks for more data from its audio thread; give it what it needs from the ring.
+    void SDLCALL fillHostAudio(void *userdata, SDL_AudioStream *stream, int additionalBytes, int)
     {
-        Spu2FrameRing *ring = g_activeRing.load(std::memory_order_acquire);
-        if (!ring)
+        auto *ring = static_cast<Spu2FrameRing *>(userdata);
+        int16_t buffer[1024 * 2];
+        while (additionalBytes > 0)
         {
-            std::memset(buffer, 0, static_cast<size_t>(frames) * 2u * sizeof(int16_t));
-            return;
+            const unsigned int frames = std::min<unsigned int>(1024u, static_cast<unsigned int>(additionalBytes) / 4u + 1u);
+            ring->pop(buffer, frames);
+            SDL_PutAudioStreamData(stream, buffer, static_cast<int>(frames * 4u));
+            additionalBytes -= static_cast<int>(frames * 4u);
         }
-        ring->pop(static_cast<int16_t *>(buffer), frames);
     }
-#endif
 }
 
 namespace
@@ -166,41 +169,37 @@ struct Spu2AudioOutput::Impl
     Spu2FrameRing ring{kRingFrames, kPrebufferFrames, kMaxLatencyFrames, kTargetLatencyFrames};
     bool started = false;
     bool unavailable = false;
-#if !defined(PLATFORM_VITA)
-    AudioStream stream{};
-#endif
+    SDL_AudioStream *stream = nullptr;
 
     void start()
     {
-#if defined(PLATFORM_VITA)
-        unavailable = true;
-#else
-        // The device is opened with the window; until then audio is dropped, like on a muted TV.
-        if (!IsAudioDeviceReady())
-            return;
-        stream = LoadAudioStream(kSpu2SampleRate, 16u, 2u);
-        if (!IsAudioStreamValid(stream))
+        if (!ps2host::initAudio())
         {
             unavailable = true;
             return;
         }
+        const SDL_AudioSpec spec{SDL_AUDIO_S16, 2, static_cast<int>(kSpu2SampleRate)};
+        stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, &fillHostAudio, &ring);
+        if (!stream)
+        {
+            std::fprintf(stderr, "[audio] cannot open the audio device: %s\n", SDL_GetError());
+            unavailable = true;
+            return;
+        }
+        if (ps2host::audioMuted())
+            SDL_SetAudioStreamGain(stream, 0.0f);
         g_activeRing.store(&ring, std::memory_order_release);
-        SetAudioStreamCallback(stream, &fillHostAudio);
-        PlayAudioStream(stream);
+        SDL_ResumeAudioStreamDevice(stream);
         started = true;
-#endif
     }
 
     ~Impl()
     {
-#if !defined(PLATFORM_VITA)
         if (started)
         {
-            StopAudioStream(stream);
+            SDL_DestroyAudioStream(stream); // stops the device and its callback
             g_activeRing.store(nullptr, std::memory_order_release);
-            UnloadAudioStream(stream);
         }
-#endif
     }
 };
 

@@ -1,3 +1,4 @@
+#include "runtime/host/host_platform.h"
 #include "ps2_debug_panel.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
@@ -10,10 +11,8 @@
 #include "Kernel/Stubs/MemoryCard.h"
 #include "Kernel/Stubs/Pad.h"
 
-#if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
+#if defined(PS2X_ENABLE_DEBUG_UI)
 #include "imgui.h"
-#include "rlImGui.h"
-#include "raylib.h"
 #endif
 
 #include <algorithm>
@@ -32,7 +31,7 @@
 
 namespace
 {
-#if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
+#if defined(PS2X_ENABLE_DEBUG_UI)
     const char *threadStatusName(EeThreadStatus status)
     {
         switch (status)
@@ -2178,10 +2177,10 @@ namespace
 }
 void PS2DebugPanel::initialize()
 {
-#if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
+#if defined(PS2X_ENABLE_DEBUG_UI)
     if (!m_initialized)
     {
-        rlImGuiSetup(true);
+        // The host platform owns the ImGui context and backends.
         m_initialized = true;
     }
 #endif
@@ -2189,10 +2188,9 @@ void PS2DebugPanel::initialize()
 
 void PS2DebugPanel::shutdown()
 {
-#if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
+#if defined(PS2X_ENABLE_DEBUG_UI)
     if (m_initialized)
     {
-        rlImGuiShutdown();
         m_initialized = false;
     }
 #endif
@@ -2200,13 +2198,13 @@ void PS2DebugPanel::shutdown()
 
 void PS2DebugPanel::draw(PS2Runtime &runtime)
 {
-#if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
+#if defined(PS2X_ENABLE_DEBUG_UI)
     if (!m_initialized)
     {
         return;
     }
 
-    if (IsKeyPressed(KEY_F1))
+    if (ps2host::IsKeyPressed(ps2host::KEY_F1))
     {
         toggleVisible();
     }
@@ -2215,8 +2213,6 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
     {
         return;
     }
-
-    rlImGuiBegin();
 
     ImGui::SetNextWindowSize(ImVec2(780.0f, 620.0f), ImGuiCond_FirstUseEver);
     if (ImGui::Begin("Runtime Debugger", &m_visible, ImGuiWindowFlags_MenuBar))
@@ -2302,8 +2298,6 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
         }
     }
     ImGui::End();
-
-    rlImGuiEnd();
 #else
     (void)runtime;
 #endif

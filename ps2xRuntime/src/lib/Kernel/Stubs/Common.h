@@ -26,5 +26,5 @@
 #include <atomic>
 #include <limits>
 
-#include "ps2_host_backend.h"
+#include "runtime/host/host_platform.h"
 #include "Helpers/Support.h"

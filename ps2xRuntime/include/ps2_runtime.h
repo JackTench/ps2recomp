@@ -37,6 +37,11 @@
 #include "runtime/ps2_vfs.h"
 #include "ps2x/iop/iop_types.h"
 
+namespace ps2host
+{
+    class Platform;
+}
+
 namespace ps2x::iop
 {
     class IopSubsystem;
@@ -545,6 +550,7 @@ private:
     std::atomic<uint32_t> m_missingFunctionPolicy{static_cast<uint32_t>(MissingFunctionPolicy::ContinueToTarget)};
     std::atomic<uint32_t> m_missingFunctionReports{0};
     std::atomic<bool> m_stopRequested{false};
+    std::unique_ptr<ps2host::Platform> m_hostPlatform; // window, input, presentation
     DebugUiCallback m_debugUiInitCallback = nullptr;
     DebugUiCallback m_debugUiDrawCallback = nullptr;
     DebugUiCallback m_debugUiShutdownCallback = nullptr;

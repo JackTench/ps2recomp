@@ -1,14 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
 
-if(NOT DEFINED CMAKE_TOOLCHAIN_FILE AND DEFINED ENV{VITASDK})
-    set(PS2X_VITA_TOOLCHAIN_FILE "$ENV{VITASDK}/share/vita.toolchain.cmake")
-    if(EXISTS "${PS2X_VITA_TOOLCHAIN_FILE}")
-        set(CMAKE_TOOLCHAIN_FILE "${PS2X_VITA_TOOLCHAIN_FILE}" CACHE PATH
-            "Toolchain file used for cross-compiling" FORCE)
-        message(STATUS "Using VitaSDK toolchain from VITASDK: ${CMAKE_TOOLCHAIN_FILE}")
-    endif()
-endif()
-
 project(PS2RetroX)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -33,11 +24,6 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64|ARM64")
     set(PS2X_IS_ARM_TARGET ON)
     set(PS2X_IS_AARCH64_TARGET ON)
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^arm|^ARM")
-    set(PS2X_IS_ARM_TARGET ON)
-endif()
-
-if((CMAKE_C_COMPILER MATCHES "arm-vita-eabi") OR
-   (CMAKE_CXX_COMPILER MATCHES "arm-vita-eabi"))
     set(PS2X_IS_ARM_TARGET ON)
 endif()
 
