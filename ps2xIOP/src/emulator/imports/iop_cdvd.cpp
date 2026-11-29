@@ -8,6 +8,8 @@
 #include "ps2x/iop/ps2_path.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <iostream>
 #include <ctime>
 #include <array>
 #include <cctype>
@@ -327,7 +329,7 @@ namespace ps2x::iop::detail
                 return true;
 
             case 24: // sceCdReadClock
-                cpu.gpr[2] = readClock(a0) ? 1u : 0u;
+                cpu.gpr[2] = readClock(a0, currentCycle) ? 1u : 0u;
                 return true;
 
             case 28: // sceCdStatus
@@ -427,9 +429,18 @@ namespace ps2x::iop::detail
     private:
         // sceCdCLOCK: status, then BCD second, minute, hour, a pad byte, day, month and two-digit year. Memory
         // card drivers stamp saved files with it, so an unanswered call leaves garbage dates on the card.
-        bool readClock(uint32_t address)
+        bool readClock(uint32_t address, uint64_t currentCycle)
         {
-            const std::time_t now = std::time(nullptr);
+            // PS2X_DETERMINISTIC: a fixed date plus emulated time, so games that seed their random
+            // numbers from the clock behave the same on every run.
+            static const bool deterministic = []()
+            {
+                const char *v = std::getenv("PS2X_DETERMINISTIC");
+                return v && *v && *v != '0';
+            }();
+            const std::time_t now = deterministic
+                                        ? static_cast<std::time_t>(1136116800 + currentCycle / kIopClockHz) // 2006-01-01 12:00 UTC
+                                        : std::time(nullptr);
             std::tm local{};
 #ifdef _WIN32
             localtime_s(&local, &now);

@@ -1,4 +1,5 @@
 #include "runtime/ee_scheduler.h"
+#include "runtime/ps2_timing.h"
 #include "runtime/ps2_control.h"
 
 #include "ps2_log.h"
@@ -13,6 +14,10 @@
 
 namespace
 {
+    std::atomic<uint64_t> g_vsyncCount{0};
+
+    // COP0 Status.EIE: the EE takes interrupts only while it is set (DI clears it, EI sets it).
+    constexpr uint32_t kCop0StatusEie = 0x10000u;
     constexpr int KE_OK = 0;
     constexpr int KE_ERROR = -1;
     constexpr int KE_ILLEGAL_PRIORITY = -403;
@@ -266,7 +271,11 @@ void EeScheduler::run()
             continue;
         }
 
-        if (!m_pendingInvocations.empty() && running->invocations.empty())
+        // Queued invocations (interrupt handlers, alarms, GS/SIF callbacks) run in interrupt
+        // context, which the EE only enters while Status.EIE is set: inside a DI ... EI critical
+        // section they wait until the thread re-enables interrupts.
+        if (!m_pendingInvocations.empty() && running->invocations.empty() &&
+            (running->activeContext().cop0_status & kCop0StatusEie) != 0u)
         {
             GuestInvocation invocation = std::move(m_pendingInvocations.front());
             m_pendingInvocations.pop_front();
@@ -1831,6 +1840,20 @@ void EeScheduler::processDueDeadlines()
         std::chrono::steady_clock::time_point pacingDeadline{};
         {
             std::unique_lock lock(m_eventMutex);
+            if (ps2timing::deterministic())
+            {
+                // Emulated time only: everything whose cycle has come is due now.
+                auto firstFuture = std::partition(m_deadlines.begin(), m_deadlines.end(),
+                                                  [this](const ScheduledEvent &item)
+                                                  { return item.deadlineCycle <= m_eeCycle; });
+                due.insert(due.end(), std::make_move_iterator(m_deadlines.begin()), std::make_move_iterator(firstFuture));
+                m_deadlines.erase(m_deadlines.begin(), firstFuture);
+                updateNextDeadline();
+                if (due.empty())
+                    return;
+            }
+            else
+            {
             const auto now = std::chrono::steady_clock::now();
             for (const ScheduledEvent &item : m_deadlines)
             {
@@ -1870,6 +1893,7 @@ void EeScheduler::processDueDeadlines()
                        std::make_move_iterator(firstFuture));
             m_deadlines.erase(m_deadlines.begin(), firstFuture);
             updateNextDeadline();
+            }
         }
 
         std::sort(due.begin(), due.end(), [](const ScheduledEvent &left, const ScheduledEvent &right)
@@ -1902,7 +1926,9 @@ void EeScheduler::processDueDeadlines()
                 // backlog of past deadlines that fire back-to-back once the load drops, running
                 // the game faster than real time until the debt is repaid.
                 const auto now = std::chrono::steady_clock::now();
-                const auto hostBase = (now - scheduled.hostDeadline > kVBlankPeriod) ? now : scheduled.hostDeadline;
+                const auto hostBase = (!ps2timing::deterministic() && now - scheduled.hostDeadline > kVBlankPeriod)
+                                          ? now
+                                          : scheduled.hostDeadline;
                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
                               hostBase + kVBlankDuration,
                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
@@ -1924,6 +1950,7 @@ void EeScheduler::processEvent(const EeEvent &event)
         break;
     case EeEventType::VBlankStart:
         ++m_vsyncTick;
+        g_vsyncCount.store(m_vsyncTick, std::memory_order_relaxed);
         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
         if ((m_vsyncTick & 1u) != 0u)
         {
@@ -2086,19 +2113,21 @@ void EeScheduler::waitForEvent()
         deadlineCycle = next->deadlineCycle;
         hostDeadline = next->hostDeadline;
     }
-    if (hasTimerDeadline)
+    // The next thing to happen is whichever comes first in emulated time. Comparing host deadlines
+    // instead would let an overdue vblank (host behind real time) hide a nearer timer event, and the
+    // idle skip would then jump over every timer interrupt up to that vblank.
+    if (hasTimerDeadline && (m_deadlines.empty() || m_eeCycle + timerCycles < deadlineCycle))
     {
-        const auto timerHostDeadline = std::chrono::steady_clock::now() + eeCyclesToHostDuration(timerCycles);
-        if (timerHostDeadline < hostDeadline)
-        {
-            deadlineCycle = m_eeCycle + timerCycles;
-            hostDeadline = timerHostDeadline;
-        }
+        deadlineCycle = m_eeCycle + timerCycles;
+        hostDeadline = std::chrono::steady_clock::now() + eeCyclesToHostDuration(timerCycles);
     }
 
-    const bool signaled = m_eventCv.wait_until(lock, hostDeadline, [this]()
-                                               { return !m_events.empty() ||
-                                                        m_stopRequested.load(std::memory_order_acquire); });
+    // Deterministic: idle time is skipped, the next deadline is reached at once.
+    const bool signaled = ps2timing::deterministic()
+                              ? (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire))
+                              : m_eventCv.wait_until(lock, hostDeadline, [this]()
+                                                     { return !m_events.empty() ||
+                                                              m_stopRequested.load(std::memory_order_acquire); });
     if (!signaled)
     {
         const uint64_t elapsed = deadlineCycle > m_eeCycle ? deadlineCycle - m_eeCycle : 0u;
@@ -2202,5 +2231,23 @@ void EeScheduler::publishIdleDebugContext()
     if (selected)
     {
         publishDebugContext(selected->activeContext());
+    }
+}
+
+namespace ps2timing
+{
+    bool deterministic()
+    {
+        static const bool enabled = []()
+        {
+            const char *v = std::getenv("PS2X_DETERMINISTIC");
+            return v && *v && *v != '0';
+        }();
+        return enabled;
+    }
+
+    uint64_t vsyncCount()
+    {
+        return g_vsyncCount.load(std::memory_order_relaxed);
     }
 }

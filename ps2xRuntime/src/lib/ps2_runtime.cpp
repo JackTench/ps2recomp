@@ -13,6 +13,7 @@
 #include "Kernel/Stubs/GS.h"
 #include "Kernel/Stubs/MPEG.h"
 #include "runtime/host/host_platform.h"
+#include "runtime/ps2_timing.h"
 #include "ps2_iop_host.h"
 #include "ps2_audio_stream.h"
 #include "ps2x/iop/iop_subsystem.h"
@@ -2571,7 +2572,7 @@ void PS2Runtime::run()
     // drawing on the game thread.
     {
         const char *asyncSetting = std::getenv("PS2X_GS_ASYNC");
-        if (!asyncSetting || asyncSetting[0] != '0')
+        if ((!asyncSetting || asyncSetting[0] != '0') && !ps2timing::deterministic())
         {
             auto backend = std::make_unique<GSCpuBackend>();
             backend->SetAsync(true);

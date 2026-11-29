@@ -1,4 +1,5 @@
 #include "runtime/ps2_pad.h"
+#include "runtime/ps2_timing.h"
 #include "runtime/ps2_control.h"
 #include "runtime/host/host_platform.h"
 #include <algorithm>
@@ -77,7 +78,10 @@ namespace
                 std::cerr << "[PS2X_PAD_SCRIPT] " << script.size() << " scripted entr" << (script.size() == 1 ? "y" : "ies") << std::endl;
             return script;
         }();
-        const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - kRuntimeStart).count();
+        // Script times are seconds since start: host time, or emulated time (vblanks) when deterministic.
+        const double now = ps2timing::deterministic()
+                               ? static_cast<double>(ps2timing::vsyncCount()) / 59.94
+                               : std::chrono::duration<double>(std::chrono::steady_clock::now() - kRuntimeStart).count();
         return ps2_pad_script::stateAt(s_script, now);
     }
 }

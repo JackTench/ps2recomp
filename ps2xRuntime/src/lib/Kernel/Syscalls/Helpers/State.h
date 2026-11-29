@@ -242,22 +242,26 @@ inline std::filesystem::path g_host_cwd;
 inline std::filesystem::path g_cdrom_cwd;
 inline std::string g_ps2_cwd_device = "host0";
 
+// Runtime-owned descriptors live in EE kernel RAM (0x00013000-0x00020000, below the kernel scratch
+// heap and above the syscall table). Games own all of user RAM: LCS runs its own allocator up to
+// the main thread's stack, so pools carved near the top of RAM were overwritten by game data, and
+// the runtime then wrote RPC packets, server fields and send payloads over the game's objects.
+static constexpr uint32_t kBootModePoolBase = 0x00013000;
+static constexpr uint32_t kBootModePoolBytes = 0x00001000;
+
 static constexpr uint32_t kRpcPacketSize = 64;
-static constexpr uint32_t kRpcPacketPoolBase = 0x01F00000;
-static constexpr uint32_t kRpcPacketPoolBytes = 0x00010000;
+static constexpr uint32_t kRpcPacketPoolBase = 0x00014000;
+static constexpr uint32_t kRpcPacketPoolBytes = 0x00004000;
 static constexpr uint32_t kRpcPacketPoolCount = kRpcPacketPoolBytes / kRpcPacketSize;
-static constexpr uint32_t kRpcServerPoolBase = 0x01F10000;
-static constexpr uint32_t kRpcServerPoolBytes = 0x00010000;
+static constexpr uint32_t kRpcServerPoolBase = 0x00018000;
+static constexpr uint32_t kRpcServerPoolBytes = 0x00004000;
 static constexpr uint32_t kRpcServerStride = 0x80;
 static constexpr uint32_t kRpcServerPoolCount = kRpcServerPoolBytes / kRpcServerStride;
 
-static constexpr uint32_t kTlsPoolBase = 0x01F20000;
-static constexpr uint32_t kTlsPoolBytes = 0x00010000;
+static constexpr uint32_t kTlsPoolBase = 0x0001C000;
+static constexpr uint32_t kTlsPoolBytes = 0x00004000;
 static constexpr uint32_t kTlsBlockSize = 0x100;
 static constexpr uint32_t kTlsPoolCount = kTlsPoolBytes / kTlsBlockSize;
-
-static constexpr uint32_t kBootModePoolBase = 0x01F30000;
-static constexpr uint32_t kBootModePoolBytes = 0x00001000;
 
 static constexpr uint32_t kSifRpcModeNowait = 0x01;
 static constexpr uint32_t kSifRpcModeNoWbDc = 0x02;

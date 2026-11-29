@@ -618,9 +618,15 @@ namespace ps2x::iop::detail
                 while (totalCycles < target)
                 {
                     advanceSpu2();
-                    servicePendingDmaInterrupts();
-                    servicePendingGuestCallbacks();
-                    timrman.serviceDue(totalCycles, *this);
+                    // Interrupt handlers (DMA, CD and SIF completions, timers) cannot run while a thread
+                    // that was stopped inside CpuSuspendIntr still holds interrupts off: that thread runs
+                    // first (beginNextReady picks it) and they are serviced once it re-enables them.
+                    if (!kernel.hasCriticalSectionInProgress())
+                    {
+                        servicePendingDmaInterrupts();
+                        servicePendingGuestCallbacks();
+                        timrman.serviceDue(totalCycles, *this);
+                    }
                     IopThread *next = kernel.beginNextReady(totalCycles);
                     if (!next)
                     {
@@ -716,7 +722,8 @@ namespace ps2x::iop::detail
                 memory.mixSpu2(frames, spu2Output);
                 spu2Cycle += static_cast<uint64_t>(frames) * IopSpu2::kCyclesPerSample;
                 schedulePendingDma();
-                servicePendingDmaInterrupts();
+                if (!kernel.hasCriticalSectionInProgress())
+                    servicePendingDmaInterrupts();
                 if (spu2Output.size() >= kFlushFrames * 2u)
                 {
                     host.audioOutput(spu2Output.data(), spu2Output.size() / 2u);
