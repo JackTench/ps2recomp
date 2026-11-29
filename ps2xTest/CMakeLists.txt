@@ -106,3 +106,17 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebI
     EnableFastReleaseMode(ps2_test_lib)
     EnableFastReleaseMode(ps2x_tests)
 endif()
+
+# Replays recorded VU1 MSCALs through the interpreter and through recompiled microprograms and
+# compares every output. PS2X_VU_REPLAY_GENERATED: ps2_vu_recomp output(s) to link in.
+set(PS2X_VU_REPLAY_GENERATED "" CACHE STRING "Generated VU microprogram sources for ps2x_vu_replay")
+add_executable(ps2x_vu_replay src/vu_replay_main.cpp ${PS2X_VU_REPLAY_GENERATED})
+target_include_directories(ps2x_vu_replay PRIVATE ${CMAKE_SOURCE_DIR}/ps2xRuntime/include)
+target_link_libraries(ps2x_vu_replay PRIVATE ps2_runtime)
+if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
+    EnableFastReleaseMode(ps2x_vu_replay)
+endif()
+if(PS2X_VU_REPLAY_GENERATED)
+    # Line numbers for sampling profilers.
+    set_source_files_properties(${PS2X_VU_REPLAY_GENERATED} PROPERTIES COMPILE_OPTIONS "-g")
+endif()

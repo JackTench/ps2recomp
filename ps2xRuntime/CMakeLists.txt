@@ -396,6 +396,7 @@ add_library(ps2_runtime STATIC
     src/lib/vu/ps2_vu1_core.cpp
     src/lib/vu/ps2_vu1_upper.cpp
     src/lib/vu/ps2_vu1_lower.cpp
+    src/lib/vu/ps2_vu_micro.cpp
     src/lib/games_database.cpp
 )
 
@@ -459,6 +460,13 @@ endif()
 file(GLOB RUNNER_SRC_FILES CONFIGURE_DEPENDS
     "${PS2X_RUNNER_GENERATED_DIR}/*.cpp"
 )
+
+# Recompiled VU microprograms (ps2_vu_recomp output) to link into the runner.
+set(PS2X_VU_GENERATED_SOURCES "" CACHE STRING "Generated VU microprogram sources (ps2_vu_recomp) for ps2EntryRunner")
+list(APPEND RUNNER_SRC_FILES ${PS2X_VU_GENERATED_SOURCES})
+if(PS2X_VU_GENERATED_SOURCES)
+    set_source_files_properties(${PS2X_VU_GENERATED_SOURCES} PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON SKIP_PRECOMPILE_HEADERS ON)
+endif()
 
 set(RUNNER_MAIN_CPP "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/main.cpp")
 set(ROOT_MAIN_CPP "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")

@@ -136,3 +136,8 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebI
     EnableFastReleaseMode(ps2_recomp_lib)
     EnableFastReleaseMode(ps2_recomp)
 endif()
+
+# Static recompiler for VU0/VU1 microprograms (header-only dependency on the runtime's VU ISA tables).
+add_executable(ps2_vu_recomp src/vu/ps2_vu_recomp.cpp)
+target_include_directories(ps2_vu_recomp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../ps2xRuntime/include)
+target_link_libraries(ps2_vu_recomp PRIVATE toml11::toml11)

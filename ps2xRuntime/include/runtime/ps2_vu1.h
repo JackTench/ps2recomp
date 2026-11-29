@@ -4,6 +4,8 @@
 #include <array>
 #include <cstdint>
 
+#include "runtime/vu/ps2_vu_isa.h"
+
 class GS;
 class PS2Memory;
 
@@ -59,63 +61,23 @@ public:
                 GS &gs, PS2Memory *memory = nullptr,
                 uint32_t top = 0, uint32_t itop = 0, uint32_t maxCycles = 65536);
 
+    // Called for every JR/JALR the interpreter executes (discovery of microprogram entry points
+    // for ps2_vu_recomp). Off when null.
+    using JumpObserver = void (*)(void *context, bool vu0, uint32_t fromPc, uint32_t target);
+    static void setJumpObserver(JumpObserver observer, void *context);
+
     VU1State &state() { return m_state; }
     const VU1State &state() const { return m_state; }
 
 private:
-    enum Pipeline : uint8_t
-    {
-        PipelineNone = 0,
-        PipelineFmac,
-        PipelineLsu,
-        PipelineFdiv,
-        PipelineEfu,
-        PipelineIalu,
-        PipelineBranch,
-        PipelineXgkick
-    };
-
-    struct VfAccess
-    {
-        uint8_t reg = 0;
-        uint8_t lanes = 0;
-    };
-
-    struct InstructionUsage
-    {
-        std::array<VfAccess, 2> vfRead{};
-        VfAccess vfWrite{};
-        uint8_t vfReadCount = 0;
-        uint16_t viRead = 0;
-        uint16_t viWrite = 0;
-        uint8_t accRead = 0;
-        uint8_t accWrite = 0;
-        uint8_t latency = 0;
-        uint8_t vfLatency = 0;
-        uint8_t viLatency = 0;
-        Pipeline pipeline = PipelineNone;
-        bool waitQ = false;
-        bool waitP = false;
-        bool readsClip = false;
-        bool writesClip = false;
-        bool delaysNextBranchRead = false;
-        bool reserved = false;
-    };
-
-    struct DecodedInstructionPair
-    {
-        uint32_t lower = 0;
-        uint32_t upper = 0;
-        InstructionUsage lowerUsage{};
-        InstructionUsage upperUsage{};
-        bool iBit = false;
-        bool eBit = false;
-        bool mBit = false;
-        bool dBit = false;
-        bool tBit = false;
-        uint8_t upperVfShadowReg = 0;
-        uint8_t suppressedLowerVf = 0;
-    };
+    using Pipeline = ps2vu::Pipeline;
+    using VfAccess = ps2vu::VfAccess;
+    using InstructionUsage = ps2vu::InstructionUsage;
+    using DecodedInstructionPair = ps2vu::DecodedPair;
+    static constexpr Pipeline PipelineFdiv = ps2vu::PipelineFdiv;
+    static constexpr Pipeline PipelineEfu = ps2vu::PipelineEfu;
+    static constexpr Pipeline PipelineBranch = ps2vu::PipelineBranch;
+    static constexpr Pipeline PipelineXgkick = ps2vu::PipelineXgkick;
 
     struct FlagPipelineEntry
     {
@@ -205,14 +167,22 @@ private:
         }
     };
 
-    static constexpr uint32_t kFmacLatency = 4u;
-    static constexpr uint32_t kAccForwardLatency = 1u;
+    static constexpr uint32_t kFmacLatency = ps2vu::kFmacLatency;
+    static constexpr uint32_t kAccForwardLatency = ps2vu::kAccForwardLatency;
     static constexpr uint32_t kMaxFlagEntries = 8u;
     static constexpr uint32_t kMaxPendingStores = 8u;
     static constexpr uint32_t kMaxPendingVfWrites = 16u;
     static constexpr uint32_t kMaxPendingViWrites = 8u;
     static constexpr uint32_t kMaxPendingAccWrites = 8u;
     static constexpr uint32_t kMaxDecodedPairs = 0x4000u / 8u;
+
+    static JumpObserver s_jumpObserver;
+    static void *s_jumpObserverContext;
+    void noteJump(uint32_t target)
+    {
+        if (s_jumpObserver)
+            s_jumpObserver(s_jumpObserverContext, m_unit == Unit::VU0, m_state.pc, target);
+    }
 
     Unit m_unit;
     VU1State m_state;
@@ -257,15 +227,16 @@ private:
     bool m_pendingHaltD = false;
     bool m_pendingHaltT = false;
 
+    // Runs the program at m_state.pc from a statically recompiled image when one matches micro
+    // memory (see runtime/vu/ps2_vu_micro.h). Returns false when there is none.
+    bool runRecompiled(uint8_t *vuCode, uint32_t codeSize,
+                       uint8_t *vuData, uint32_t dataSize,
+                       GS &gs, PS2Memory *memory, uint32_t maxCycles);
+
     void run(uint8_t *vuCode, uint32_t codeSize,
              uint8_t *vuData, uint32_t dataSize,
              GS &gs, PS2Memory *memory, uint32_t maxCycles);
 
-    InstructionUsage decodeUpperUsage(uint32_t upper) const;
-    InstructionUsage decodeLowerUsage(uint32_t lower) const;
-    static void addVfRead(InstructionUsage &usage, uint8_t reg, uint8_t lanes);
-    static void addVfWrite(InstructionUsage &usage, uint8_t reg, uint8_t lanes);
-    static uint8_t vfReadLanes(const InstructionUsage &usage, uint8_t reg);
     DecodedInstructionPair decodeInstructionPair(const uint8_t *vuCode, uint32_t pc) const;
     DecodedInstructionPair getDecodedInstructionPairForPc(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory, uint32_t pc);
     void rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t codeSize, const PS2Memory *memory, uint64_t generation);
