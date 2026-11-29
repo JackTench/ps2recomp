@@ -1,4 +1,5 @@
 #include "ps2_runtime.h"
+#include "runtime/ps2_game_patches.h"
 #include "games_database.h"
 #if defined(PS2X_ENABLE_DEBUG_UI)
 #include "ps2_debug_panel.h"
@@ -221,6 +222,7 @@ int main(int argc, char *argv[])
             return 1;
         }
 
+        ps2patch::applyPatches(runtime);
         runtime.run();
 
 #ifdef _DEBUG

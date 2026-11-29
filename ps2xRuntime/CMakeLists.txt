@@ -261,6 +261,7 @@ add_library(ps2_runtime STATIC
     src/lib/vu/ps2_vu1_upper.cpp
     src/lib/vu/ps2_vu1_lower.cpp
     src/lib/vu/ps2_vu_micro.cpp
+    src/lib/ps2_game_patches.cpp
     src/lib/host/host_common.cpp
     src/lib/host/host_platform_sdl3.cpp
     src/lib/vk/vk_context.cpp
@@ -327,6 +328,13 @@ endif()
 file(GLOB RUNNER_SRC_FILES CONFIGURE_DEPENDS
     "${PS2X_RUNNER_GENERATED_DIR}/*.cpp"
 )
+
+# A port's own C++ (game patches, see runtime/ps2_game_patches.h) to link into the runner.
+set(PS2X_GAME_SOURCES "" CACHE STRING "Port-specific sources (game patches) for ps2EntryRunner")
+list(APPEND RUNNER_SRC_FILES ${PS2X_GAME_SOURCES})
+if(PS2X_GAME_SOURCES)
+    set_source_files_properties(${PS2X_GAME_SOURCES} PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON SKIP_PRECOMPILE_HEADERS ON)
+endif()
 
 # Recompiled VU microprograms (ps2_vu_recomp output) to link into the runner.
 set(PS2X_VU_GENERATED_SOURCES "" CACHE STRING "Generated VU microprogram sources (ps2_vu_recomp) for ps2EntryRunner")
