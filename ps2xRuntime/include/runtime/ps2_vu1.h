@@ -189,6 +189,20 @@ private:
         uint64_t issueCycle = 0;
         bool active = false;
         bool currentTagEop = false;
+
+        // Clears the transfer state. The packet buffer is left as is: it is always
+        // written before it is read, and zeroing 64 KB per XGKICK is measurable.
+        void resetTransfer()
+        {
+            sourceAddress = 0;
+            totalBytes = 0;
+            copiedBytes = 0;
+            currentTagEnd = 0;
+            cycleCredit = 0;
+            issueCycle = 0;
+            active = false;
+            currentTagEop = false;
+        }
     };
 
     static constexpr uint32_t kFmacLatency = 4u;
@@ -225,6 +239,9 @@ private:
     std::array<uint64_t, 4> m_accLatestWrite{};
 
     uint64_t m_cycle = 0;
+    // Earliest readyCycle of any queued pipeline entry (UINT64_MAX when none), so
+    // commitReadyPipelines can return at once on cycles where nothing is due.
+    uint64_t m_nextCommitCycle = UINT64_MAX;
     uint64_t m_nextWriteSequence = 0;
     uint64_t m_efuResourceReady = 0;
     uint32_t m_workingClip = 0;
@@ -278,6 +295,11 @@ private:
 
     void resetScheduler();
     void commitReadyPipelines();
+    void noteQueuedCommit(uint64_t readyCycle)
+    {
+        if (readyCycle < m_nextCommitCycle)
+            m_nextCommitCycle = readyCycle;
+    }
     void advanceOneCycle();
     void advanceTo(uint64_t targetCycle);
     void flushPipelines();
