@@ -1,11 +1,17 @@
 #include "runtime/ps2_vu1.h"
 #include "runtime/vu/ps2_vu_micro.h"
+#include <iostream>
 #include "runtime/gs/ps2_gif_arbiter.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ps2_memory.h"
 #include "ps2_vu1_detail.h"
 
 #include <algorithm>
+#include <map>
+#include <sstream>
+#include <vector>
+#include <memory>
+#include <mutex>
 #include <cfenv>
 #include <cmath>
 #include <cstdio>
@@ -16,6 +22,68 @@
 #include <ps2_log.h>
 
 using ps2vu::laneForComponent;
+
+namespace
+{
+    // PS2X_VU_VERIFY: PATH1 packets of the current program are also collected here, and the
+    // reference (interpreter) run does not send them to the GS.
+    thread_local std::vector<uint8_t> *t_packetCapture = nullptr;
+    thread_local bool t_submitPackets = true;
+
+    void logVerifyMismatch(const ps2vu::MicroRegion *region, uint32_t startPc, const VU1State &ref, const VU1State &got,
+                           const std::vector<uint8_t> &refData, const uint8_t *gotData, uint32_t dataSize,
+                           const std::vector<uint8_t> &refPackets, const std::vector<uint8_t> &gotPackets,
+                           bool handBack, uint32_t handBackPc)
+    {
+        static std::mutex lock;
+        static std::map<uint32_t, int> reported;
+        std::lock_guard<std::mutex> guard(lock);
+        if (reported[startPc]++ >= 3)
+            return;
+        std::ostringstream o;
+        o << "[vu-verify] MISMATCH program 0x" << std::hex << startPc << " (" << region->name << ")";
+        if (handBack)
+            o << " handed back at 0x" << handBackPc;
+        o << std::dec;
+        for (int r = 0; r < 32; ++r)
+            for (int c = 0; c < 4; ++c)
+                if (std::memcmp(&ref.vf[r][c], &got.vf[r][c], 4) != 0)
+                    o << "\n[vu-verify]   vf" << r << "." << "xyzw"[c] << " interp=" << ref.vf[r][c] << " recompiled=" << got.vf[r][c];
+        for (int r = 0; r < 16; ++r)
+            if (ref.vi[r] != got.vi[r])
+                o << "\n[vu-verify]   vi" << r << " interp=" << ref.vi[r] << " recompiled=" << got.vi[r];
+        for (int c = 0; c < 4; ++c)
+            if (std::memcmp(&ref.acc[c], &got.acc[c], 4) != 0)
+                o << "\n[vu-verify]   acc." << "xyzw"[c] << " interp=" << ref.acc[c] << " recompiled=" << got.acc[c];
+        if (std::memcmp(&ref.q, &got.q, 4) != 0)
+            o << "\n[vu-verify]   q interp=" << ref.q << " recompiled=" << got.q;
+        if (std::memcmp(&ref.p, &got.p, 4) != 0)
+            o << "\n[vu-verify]   p interp=" << ref.p << " recompiled=" << got.p;
+        if (ref.clip != got.clip)
+            o << "\n[vu-verify]   clip interp=0x" << std::hex << ref.clip << " recompiled=0x" << got.clip << std::dec;
+        if (ref.pc != got.pc)
+            o << "\n[vu-verify]   pc interp=0x" << std::hex << ref.pc << " recompiled=0x" << got.pc << std::dec;
+        int shown = 0;
+        for (uint32_t a = 0; a + 4 <= dataSize && shown < 8; a += 4)
+            if (std::memcmp(&refData[a], gotData + a, 4) != 0)
+            {
+                uint32_t x, y;
+                std::memcpy(&x, &refData[a], 4);
+                std::memcpy(&y, gotData + a, 4);
+                o << "\n[vu-verify]   data[0x" << std::hex << a << "] interp=" << x << " recompiled=" << y << std::dec;
+                ++shown;
+            }
+        if (refPackets != gotPackets)
+        {
+            size_t first = 0;
+            while (first < refPackets.size() && first < gotPackets.size() && refPackets[first] == gotPackets[first])
+                ++first;
+            o << "\n[vu-verify]   PATH1 bytes interp=" << refPackets.size() << " recompiled=" << gotPackets.size()
+              << ", first difference at byte " << first;
+        }
+        std::cerr << o.str() << std::endl;
+    }
+}
 
 VU1Interpreter::JumpObserver VU1Interpreter::s_jumpObserver = nullptr;
 void *VU1Interpreter::s_jumpObserverContext = nullptr;
@@ -944,6 +1012,17 @@ void VU1Interpreter::finishXgkick()
 {
     if (!m_xgkick.active)
         return;
+    if (t_packetCapture)
+    {
+        const uint8_t *size = reinterpret_cast<const uint8_t *>(&m_xgkick.totalBytes);
+        t_packetCapture->insert(t_packetCapture->end(), size, size + 4);
+        t_packetCapture->insert(t_packetCapture->end(), m_xgkick.packet.data(), m_xgkick.packet.data() + m_xgkick.totalBytes);
+    }
+    if (!t_submitPackets)
+    {
+        m_xgkick.active = false;
+        return;
+    }
     if (m_activeMemory)
         m_activeMemory->submitGifPacket(GifPathId::Path1, m_xgkick.packet.data(), m_xgkick.totalBytes);
     else if (m_activeGs)
@@ -1210,7 +1289,21 @@ bool VU1Interpreter::runRecompiled(uint8_t *vuCode, uint32_t codeSize,
     if (ps2vu::discoveryEnabled())
         ps2vu::discoveryNoteStart(vu0 ? 0u : 1u, vuCode, codeSize, generation, m_state.pc);
 
+    // PS2X_VU_VERIFY: keep the inputs for a reference run through the interpreter.
+    const ps2vu::MicroRegion *verifyRegion =
+        ps2vu::microVerifyEnabled() ? ps2vu::findMicroRegion(vu0 ? 0u : 1u, vuCode, codeSize, generation, m_state.pc) : nullptr;
+    VU1State verifyBefore{};
+    std::vector<uint8_t> verifyData;
+    std::vector<uint8_t> verifyPackets;
+    if (verifyRegion)
+    {
+        verifyBefore = m_state;
+        verifyData.assign(vuData, vuData + dataSize);
+        t_packetCapture = &verifyPackets;
+    }
+
     ps2vu::MicroEnv env;
+    env.packetCapture = verifyRegion ? &verifyPackets : nullptr;
     env.st = &m_state;
     env.data = vuData;
     env.dataSize = dataSize;
@@ -1225,7 +1318,10 @@ bool VU1Interpreter::runRecompiled(uint8_t *vuCode, uint32_t codeSize,
     if (useVuRounding && previousRoundingMode != -1)
         std::fesetround(previousRoundingMode);
     if (!ran)
+    {
+        t_packetCapture = nullptr;
         return false;
+    }
 
     m_cycle += static_cast<uint64_t>(env.cycles);
     m_state.cycles = m_cycle;
@@ -1240,6 +1336,42 @@ bool VU1Interpreter::runRecompiled(uint8_t *vuCode, uint32_t codeSize,
         const uint64_t used = static_cast<uint64_t>(env.cycles);
         if (used < maxCycles)
             run(vuCode, codeSize, vuData, dataSize, gs, memory, static_cast<uint32_t>(maxCycles - used));
+    }
+
+    if (verifyRegion)
+    {
+        t_packetCapture = nullptr;
+        // Reference: the interpreter from the same inputs, on copies, sending nothing to the GS.
+        static thread_local std::unique_ptr<VU1Interpreter> reference[2];
+        std::unique_ptr<VU1Interpreter> &ref = reference[vu0 ? 0 : 1];
+        if (!ref)
+            ref = std::make_unique<VU1Interpreter>(m_unit);
+        ref->state() = verifyBefore;
+        std::vector<uint8_t> refData = verifyData;
+        std::vector<uint8_t> refPackets;
+        t_packetCapture = &refPackets;
+        t_submitPackets = false;
+        ref->execute(vuCode, codeSize, refData.data(), dataSize, gs, nullptr, verifyBefore.pc, verifyBefore.top,
+                     verifyBefore.itop, maxCycles);
+        t_packetCapture = nullptr;
+        t_submitPackets = true;
+
+        VU1State a = ref->state(), b = m_state;
+        a.cycles = b.cycles = 0;
+        if (!verifyRegion->macExact)
+            a.mac = b.mac = 0;
+        if (!verifyRegion->statusExact)
+            a.status = b.status = 0;
+        const bool same = std::memcmp(&a, &b, sizeof(a)) == 0 && std::memcmp(refData.data(), vuData, dataSize) == 0 &&
+                          refPackets == verifyPackets;
+        static std::atomic<uint64_t> checked{0}, mismatched{0};
+        if (!same)
+            ++mismatched;
+        if ((++checked % 20000u) == 0u)
+            std::cerr << "[vu-verify] " << checked.load() << " programs checked, " << mismatched.load() << " differed" << std::endl;
+        if (!same)
+            logVerifyMismatch(verifyRegion, verifyBefore.pc, a, b, refData, vuData, dataSize, refPackets, verifyPackets,
+                              env.handBack, env.handBackPc);
     }
     return true;
 }

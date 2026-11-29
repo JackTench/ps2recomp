@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <vector>
 
 #include <immintrin.h>
 
@@ -48,6 +49,8 @@ namespace ps2vu
         bool handBack = false;     // stopped early: continue in the interpreter at handBackPc
         uint32_t handBackPc = 0;
         bool error = false;        // PATH1 transfer error (the interpreter stops the program too)
+        // Verification (PS2X_VU_VERIFY): PATH1 packets are also appended here (u32 size + bytes).
+        std::vector<uint8_t> *packetCapture = nullptr;
     };
 
     // ------------------------------------------------------------------------------------------
@@ -91,6 +94,10 @@ namespace ps2vu
     // there is no region for startPc. A jump to code without a region sets env.handBack.
     bool runMicroProgram(MicroEnv &env, uint8_t unit, const uint8_t *code, uint32_t codeSize,
                          uint64_t codeGeneration, uint32_t startPc);
+    // PS2X_VU_VERIFY=1: every recompiled program is checked against the interpreter (run first on a
+    // copy) and differences are logged. Slow; for finding recompiler bugs in the live game.
+    bool microVerifyEnabled();
+
     // On unless PS2X_VU_RECOMPILED=0; the replay tool switches it to compare against the interpreter.
     bool microImagesEnabled();
     void setMicroImagesEnabled(bool enabled);

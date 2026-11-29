@@ -95,6 +95,16 @@ namespace ps2vu
     }
 
     bool microImagesEnabled() { return enabledFlag(); }
+
+    bool microVerifyEnabled()
+    {
+        static const bool enabled = []()
+        {
+            const char *v = std::getenv("PS2X_VU_VERIFY");
+            return v && *v && *v != '0';
+        }();
+        return enabled;
+    }
     void setMicroImagesEnabled(bool enabled) { enabledFlag() = enabled; }
 
     void registerMicroRegion(const MicroRegion *region)
@@ -379,6 +389,12 @@ namespace ps2vu
             {
                 if (currentTagEop)
                 {
+                    if (env.packetCapture)
+                    {
+                        const uint8_t *size = reinterpret_cast<const uint8_t *>(&totalBytes);
+                        env.packetCapture->insert(env.packetCapture->end(), size, size + 4);
+                        env.packetCapture->insert(env.packetCapture->end(), packet, packet + totalBytes);
+                    }
                     if (env.memory)
                         env.memory->submitGifPacket(GifPathId::Path1, packet, totalBytes);
                     else if (env.gs)
