@@ -2,12 +2,27 @@
 // Arithmetic self-test for gs_raster.comp (PS2X_GS_SELFTEST=1): the GPU must reproduce the CPU's
 // IEEE float results bit for bit. Each invocation reads (a, b, c) and writes the results of the
 // operations the rasterizer relies on; GSVulkanBackend compares them with the CPU's.
-#extension GL_ARB_gpu_shader_fp64 : require
 layout(local_size_x = 256) in;
 layout(std430, binding = 0) readonly buffer In { vec4 inputs[]; };
 layout(std430, binding = 1) writeonly buffer Out { uvec4 outputs[]; };
 
-float divf(float a, float b) { return float(double(a) / double(b)); }
+// Correctly rounded a / b (IEEE round to nearest even) in fp32 only, as the CPU's a / b: a refined
+// reciprocal, the quotient, then one correction from the exact residual (fma). Exact for normal
+// operands with a normal quotient, for a = +-0 and for b = +-inf (checked bit for bit against the
+// CPU: every mantissa of b against 64 values of a, and 2^28 random pairs over exponents -60..60).
+// Replaced float(double(a) / double(b)), whose fp64 division cost 54 registers per thread here.
+float divf(float a, float b)
+{
+    if (isinf(b))
+        return a / b;
+    precise float y = 1.0 / b;
+    precise float e = fma(-b, y, 1.0);
+    precise float y1 = fma(e, y, y);
+    precise float q = a * y1;
+    precise float r = fma(-b, q, a);
+    precise float q1 = fma(r, y1, q);
+    return r == 0.0 ? q : q1; // q exact (keeps the sign of a zero quotient)
+}
 
 int lroundf(float v)
 {

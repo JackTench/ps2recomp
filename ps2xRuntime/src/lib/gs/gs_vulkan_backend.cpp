@@ -237,11 +237,12 @@ void GSVulkanBackend::collectTimestamps(Slot &slot)
         ++m_gpuTime.segments;
         if (i / 3u < slot.segmentSizes.size())
         {
-            const auto [tiles, pairs] = slot.segmentSizes[i / 3u];
+            const auto [tiles, pairs, maxTile] = slot.segmentSizes[i / 3u];
             const int b = tiles <= 1u ? 0 : tiles <= 4u ? 1 : tiles <= 16u ? 2 : tiles <= 64u ? 3 : tiles <= 256u ? 4 : 5;
             m_gpuTime.bucketNs[b] += dispatch;
             ++m_gpuTime.bucketSegments[b];
             m_gpuTime.bucketPairs[b] += pairs;
+            m_gpuTime.bucketMaxTile[b] += maxTile;
         }
     }
     m_gpuTime.busyNs += ns(t[0], t[n - 1]);
@@ -1560,11 +1561,12 @@ void GSVulkanBackend::flushGpu(FlushReason reason)
     // scattered write crosses the bus uncached.
     m_tileScratch.resize(static_cast<size_t>(activeTiles) * 4u);
     m_tilePrimScratch.resize(m_binPairs.size());
-    uint32_t first = 0;
+    uint32_t first = 0, maxTile = 0;
     for (uint32_t i = 0; i < activeTiles; ++i)
     {
         const uint32_t tile = m_binTiles[i];
         const uint32_t count = m_binCounts[tile];
+        maxTile = std::max(maxTile, count);
         uint32_t *t = m_tileScratch.data() + i * 4u;
         t[0] = (tile % kTileGrid) * kTileSize | (((tile / kTileGrid) * kTileSize) << 16u);
         t[1] = tilePrimBase + first;
@@ -1713,7 +1715,7 @@ void GSVulkanBackend::flushGpu(FlushReason reason)
         vkCmdDispatch(cmd, activeTiles, 1, 1);
     writeTimestamp(*slot);
     if (m_gpuTiming)
-        slot->segmentSizes.emplace_back(activeTiles, static_cast<uint32_t>(m_binPairs.size()));
+        slot->segmentSizes.push_back({activeTiles, static_cast<uint32_t>(m_binPairs.size()), maxTile});
 
     slot->primsUsed += static_cast<uint32_t>(m_batchPrims.size());
     slot->statesUsed += static_cast<uint32_t>(m_batchStates.size());
@@ -2066,11 +2068,14 @@ void GSVulkanBackend::reportStats()
         static const char *names[6] = {"1", "2-4", "5-16", "17-64", "65-256", "257+"};
         for (int b = 0; b < 6; ++b)
             if (g.bucketSegments[b] != 0u)
-                std::fprintf(stderr, "[gs-vk gputime]   tiles %-6s segments=%-8llu dispatch=%6.0fms (%4.1f%%) avg=%6.1fus pairs/segment=%.0f ns/pair=%.0f\n",
+                std::fprintf(stderr, "[gs-vk gputime]   tiles %-6s segments=%-8llu dispatch=%6.0fms (%4.1f%%) avg=%6.1fus pairs/segment=%.0f ns/pair=%.0f"
+                                     " busiest-tile=%.0f ns/busiest-pair=%.0f\n",
                              names[b], static_cast<unsigned long long>(g.bucketSegments[b]), g.bucketNs[b] / 1e6,
                              100.0 * g.bucketNs[b] / std::max(g.dispatchNs, 1.0), g.bucketNs[b] / 1e3 / g.bucketSegments[b],
                              static_cast<double>(g.bucketPairs[b]) / g.bucketSegments[b],
-                             g.bucketPairs[b] ? g.bucketNs[b] / g.bucketPairs[b] : 0.0);
+                             g.bucketPairs[b] ? g.bucketNs[b] / g.bucketPairs[b] : 0.0,
+                             static_cast<double>(g.bucketMaxTile[b]) / g.bucketSegments[b],
+                             g.bucketMaxTile[b] ? g.bucketNs[b] / g.bucketMaxTile[b] : 0.0);
         m_gpuTime = {};
         m_gpuTimeSince = now;
     }

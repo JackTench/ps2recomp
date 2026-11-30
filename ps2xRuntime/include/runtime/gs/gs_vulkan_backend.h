@@ -17,6 +17,7 @@
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/vk/vk_context.h"
 
+#include <array>
 #include <bitset>
 #include <map>
 #include <chrono>
@@ -152,7 +153,7 @@ private:
         uint32_t clutLoadsUsed = 0, clutSnapshotsUsed = 0, mergesUsed = 0;
         uint32_t segments = 0;
         uint32_t queries = 0; // PS2X_GS_GPUTIME: timestamps written in this slot's query range
-        std::vector<std::pair<uint32_t, uint32_t>> segmentSizes; // per timed segment: tiles, tile-primitive pairs
+        std::vector<std::array<uint32_t, 3>> segmentSizes; // per timed segment: tiles, tile-primitive pairs, most in one tile
     };
     static constexpr uint32_t kSlots = 4;
 
@@ -373,7 +374,7 @@ private:
         uint64_t segments = 0, submits = 0, untimed = 0;
         // by tiles in the segment: 1, 2-4, 5-16, 17-64, 65-256, 257+
         double bucketNs[6] = {};
-        uint64_t bucketSegments[6] = {}, bucketPairs[6] = {};
+        uint64_t bucketSegments[6] = {}, bucketPairs[6] = {}, bucketMaxTile[6] = {};
     } m_gpuTime;
     std::chrono::steady_clock::time_point m_gpuTimeSince{};
     void writeTimestamp(Slot &slot);
