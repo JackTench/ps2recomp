@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cfenv>
 #include <condition_variable>
@@ -259,9 +260,13 @@ struct GSThreadState
             gs.clearActiveFramebuffer(static_cast<uint32_t>(h.args[0]));
             break;
         case Cmd::Vsync:
-            if (latchRequested.exchange(false, std::memory_order_acq_rel))
+        {
+            // PS2X_GS_VRAMHASH: every vblank, so presents (and the backend's hashes) follow the stream.
+            static const bool everyVsync = [] { const char *h = std::getenv("PS2X_GS_VRAMHASH"); return h && *h && *h != '0'; }();
+            if (latchRequested.exchange(false, std::memory_order_acq_rel) || everyVsync)
                 latch(payload);
             break;
+        }
         case Cmd::Wrap:
             break;
         }

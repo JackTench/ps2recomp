@@ -4,10 +4,11 @@
 // swizzled layout and a compute shader (src/lib/gs/shaders/gs_raster.comp) draws batches of
 // primitives into it with the same arithmetic as GSCpuBackend, so the two agree pixel for pixel.
 //
-// Everything else (transfers, CLUT loads, presentation, primitives the shader does not handle yet)
-// runs in an embedded GSCpuBackend on a host shadow of local memory. The two copies are kept
-// coherent per 8 KiB page: pages the GPU wrote are downloaded before CPU work reads or writes them,
-// and pages the CPU wrote are uploaded before the next GPU batch.
+// CLUT loads also run on the GPU (a CLUT pass before each segment's primitives). Everything else
+// (transfers, presentation, primitives the shader does not handle) runs in an embedded GSCpuBackend
+// on a host shadow of local memory. The two copies are kept coherent per 8 KiB page: pages the GPU
+// wrote are downloaded before CPU work reads them, pages the CPU wrote are uploaded before the next
+// GPU batch, and uploads into pages the GPU owns are merged into them on the GPU under a mask.
 //
 // PS2X_GS=vulkan selects it. PS2X_GS_VERIFY=1 also runs a reference GSCpuBackend and compares the
 // memory each GPU batch wrote with it, reporting the first differences.
@@ -103,7 +104,7 @@ private:
         uint32_t ta0, ta1, aem;
         uint32_t fogColor;
         uint32_t clut;
-        uint32_t pad0, pad1;
+        uint32_t clutSnap, clutMode; // GPU CLUT (see m_gpuClut)
     };
 
     // Pages a primitive touches, and how; and the pixel/texel rectangles they came from, for the
@@ -142,12 +143,13 @@ private:
     // when its buffers fill. Records are allocated linearly within the slot.
     struct Slot
     {
-        Buffer prims, states, tiles, tilePrims, cluts, staging, versions;
+        Buffer prims, states, tiles, tilePrims, cluts, staging, versions, clutLoads, clutSnapshots, clutLoadData, merges;
         VkDescriptorSet set = VK_NULL_HANDLE;
         VkCommandBuffer cmd = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
         bool pending = false;
         uint32_t primsUsed = 0, statesUsed = 0, tilesUsed = 0, tilePrimsUsed = 0, clutsUsed = 0, stagingPagesUsed = 0, versionsUsed = 0;
+        uint32_t clutLoadsUsed = 0, clutSnapshotsUsed = 0, mergesUsed = 0;
         uint32_t segments = 0;
         uint32_t queries = 0; // PS2X_GS_GPUTIME: timestamps written in this slot's query range
         std::vector<std::pair<uint32_t, uint32_t>> segmentSizes; // per timed segment: tiles, tile-primitive pairs
@@ -162,6 +164,7 @@ private:
         CpuAccess,  // CPU-side work touches pages the batch draws or samples
         Explicit,   // Flush/Sync/Reset/Present/verification
         Hazard,     // it draws over pages an earlier primitive of the batch samples
+        Clut,       // a CLUT load reads pages the batch draws
         Count
     };
 
@@ -206,7 +209,8 @@ private:
         Other,
         Count
     };
-    void cpuAccess(const PageSet &read, const PageSet &write, Access who = Access::Other);
+    // `merged`: written pages that are merged on the GPU instead (see m_mergePages), so not downloaded.
+    void cpuAccess(const PageSet &read, const PageSet &write, Access who = Access::Other, const PageSet &merged = PageSet{});
     void markCpuWrite(const PageSet &write);
     void download(const PageSet &pages);
     void recordPageCopies(VkCommandBuffer cmd, VkBuffer source, VkBuffer destination, const PageSet &pages);
@@ -243,6 +247,7 @@ private:
     VkDescriptorSetLayout m_setLayout = VK_NULL_HANDLE;
     VkPipelineLayout m_pipelineLayout = VK_NULL_HANDLE;
     VkPipeline m_pipeline = VK_NULL_HANDLE;
+    VkPipeline m_clutPipeline = VK_NULL_HANDLE;
     VkDescriptorPool m_descriptorPool = VK_NULL_HANDLE;
     VkCommandPool m_commandPool = VK_NULL_HANDLE;
     VkCommandBuffer m_cmd = VK_NULL_HANDLE;
@@ -273,7 +278,15 @@ private:
     struct VersionEntry
     {
         uint32_t page, epochEnd;
+        uint32_t data; // its page in m_versionData, or kGpuVersion: copied from the GPU's page
     };
+    static constexpr uint32_t kGpuVersion = 0xFFFFFFFFu;
+    // Versions of pages the GPU owns are copied on the GPU (local memory to the version area), in
+    // stream order: recorded before the next command that changes local memory.
+    std::vector<VkBufferCopy> m_gpuVersionCopies;
+    void recordGpuVersionCopies(VkCommandBuffer cmd);
+    // Applies pending upload merges now, in the open slot (with barriers around).
+    void flushMerges();
     bool m_gpuVersioning = true;
     uint32_t m_epoch = 0;
     std::vector<VersionEntry> m_versions;  // in creation order; m_versionData holds their pages
@@ -286,6 +299,35 @@ private:
     void versionSampledPages(const PageSet &write);
     bool m_batchHasTarget = false;
     uint32_t m_batchFbp = 0, m_batchFbw = 0, m_batchFpsm = 0, m_batchZbp = 0, m_batchZpsm = 0;
+    // CLUT loads on the GPU (PS2X_GS_CLUT_CPU=1: on the shadow, expanded per primitive on the CPU).
+    // The GS CLUT buffer lives in m_clutCurrent; a segment's loads are replayed in stream order by
+    // the CLUT pass before its primitives draw, each leaving a snapshot that later primitives sample
+    // (GpuState::clutSnap). Loads read pages as they were when queued: pages the batch drew cut it
+    // first, and pages uploaded afterwards are versioned like sampled texture pages (m_batchClutRead).
+    // m_cpu's CLUT is refreshed from the GPU only when a CPU-drawn primitive needs it.
+    bool m_gpuClut = true;
+    Buffer m_clutCurrent;
+    std::vector<uint32_t> m_batchClutLoads; // 8 words per load (gs_raster.comp ClutLoads)
+    PageSet m_batchClutRead;
+    uint32_t m_clutCbp[2] = {};
+    bool m_cpuClutStale = false;
+    uint64_t m_gpuClutLoads = 0, m_cpuClutSyncs = 0;
+    void syncCpuClut();
+
+    // Uploads into pages the GPU owns (drawn there, newer than the shadow) without downloading them:
+    // the upload writes the shadow as usual, m_mask runs the same transfer over m_maskMemory with
+    // all-ones data so the bits it wrote are known exactly (nibbles for 4-bit formats, 24 of 32 bits
+    // for CT24), and the GPU merges data under that mask into the page before anything reads it
+    // (applyMerges: at the next segment, or before a download). The pages stay GPU-owned. Avoided a
+    // download per texture upload into the pages LCS draws its palettes in. PS2X_GS_MERGE=0: off.
+    bool m_gpuMerge = true;
+    bool m_transferMerges = false; // the current host-to-local transfer runs through m_mask
+    std::unique_ptr<GSCpuBackend> m_mask;
+    std::vector<uint8_t> m_maskMemory, m_ones;
+    PageSet m_mergePages;
+    uint64_t m_mergeUploads = 0, m_mergedPages = 0;
+    // Records the merge of m_mergePages into `slot`'s command buffer (barriers are the caller's).
+    void applyMerges(Slot &slot);
     uint32_t m_lastClut[256] = {};
     bool m_haveLastClut = false; // m_lastClut is the batch's newest CLUT entry
     // What m_lastClut was expanded from: the CLUT generation and the state fields it depends on.

@@ -3020,6 +3020,15 @@ uint64_t GSCpuBackend::ClutGeneration() const
     return m_clutGeneration;
 }
 
+void GSCpuBackend::SetClut(const uint16_t *entries)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    // Queued primitives captured their palettes; a batch in flight samples m_clut only through them.
+    WaitInFlightUnlocked();
+    std::copy(entries, entries + m_clut.size(), m_clut.begin());
+    m_clutGeneration = nextClutGeneration();
+}
+
 void GSCpuBackend::ExpandClutTo(const GSDrawState &state, uint32_t *rgba)
 {
     std::lock_guard<std::mutex> lock(m_mutex);

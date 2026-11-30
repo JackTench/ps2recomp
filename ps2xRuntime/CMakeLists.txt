@@ -319,6 +319,14 @@ foreach(shader ${PS2X_GS_SHADERS})
         VERBATIM)
     list(APPEND PS2X_GS_SHADER_OUTPUTS "${output}")
 endforeach()
+# The CLUT pass is gs_raster.comp's other entry point (CLUT_PASS).
+set(output "${PS2X_SHADER_OUT}/gs_clut.comp.inc")
+add_custom_command(OUTPUT "${output}"
+    COMMAND "${PS2X_GLSLC}" --target-env=vulkan1.1 -O -DCLUT_PASS -mfmt=c -o "${output}" "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/shaders/gs_raster.comp"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/shaders/gs_raster.comp"
+    COMMENT "glslc gs_raster.comp (CLUT_PASS)"
+    VERBATIM)
+list(APPEND PS2X_GS_SHADER_OUTPUTS "${output}")
 add_custom_target(ps2x_gs_shaders DEPENDS ${PS2X_GS_SHADER_OUTPUTS})
 add_dependencies(ps2_runtime ps2x_gs_shaders)
 target_include_directories(ps2_runtime PRIVATE "${PS2X_SHADER_OUT}")

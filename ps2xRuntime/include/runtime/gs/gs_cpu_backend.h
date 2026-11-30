@@ -40,6 +40,8 @@ public:
     // The palette `state` samples, as 256 RGBA8888 entries (CLUT, CSM/CSA and TEXA applied), from the
     // CLUT the last LoadClut loaded. Used by renderers that draw elsewhere but keep this backend's CLUT.
     void ExpandClutTo(const GSDrawState &state, uint32_t *rgba);
+    // Replaces the CLUT buffer (512 16-bit entries), for renderers that load CLUTs elsewhere.
+    void SetClut(const uint16_t *entries);
     // Changes whenever LoadClut changes the CLUT (to cache ExpandClutTo results).
     uint64_t ClutGeneration() const;
 
