@@ -1,14 +1,15 @@
 #include "runtime/ps2_vu1.h"
 #include "runtime/vu/ps2_vu_micro.h"
 #include <iostream>
+#include <sstream>
+#include <atomic>
+#include <map>
 #include "runtime/gs/ps2_gif_arbiter.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ps2_memory.h"
 #include "ps2_vu1_detail.h"
 
 #include <algorithm>
-#include <map>
-#include <sstream>
 #include <vector>
 #include <memory>
 #include <mutex>
@@ -1008,10 +1009,86 @@ void VU1Interpreter::progressXgkick()
     }
 }
 
+std::atomic<uint64_t> g_lcsDiagXgkickDone{0}; // [lcs-diag] TEMPORARY
+std::atomic<uint64_t> g_lcsDiagGifBytes{0}; // [lcs-diag] TEMPORARY
+
 void VU1Interpreter::finishXgkick()
 {
     if (!m_xgkick.active)
         return;
+    {
+        // [lcs-diag] TEMPORARY: decode a dozen in-game PATH1 packets
+        const uint64_t n = ++g_lcsDiagXgkickDone;
+        static int s_dumped = 0;
+        uint64_t lcsTagLo = 0;
+        if (m_xgkick.totalBytes >= 16u)
+            std::memcpy(&lcsTagLo, m_xgkick.packet.data(), 8);
+        const bool lcsStrip = ((lcsTagLo >> 46) & 1u) != 0u && ((lcsTagLo >> 47) & 7u) == 4u && (lcsTagLo & 0x7FFFu) > 4u &&
+                              ((lcsTagLo >> 60) & 0xFu) == 3u;
+        if (n > 30000u && lcsStrip && (n % 7u) == 0u && s_dumped < 6)
+        {
+            ++s_dumped;
+            const uint8_t *pk = m_xgkick.packet.data();
+            uint64_t hi;
+            std::memcpy(&hi, pk + 8, 8);
+            std::ostringstream o;
+            o << "[lcs-diag-strip] #" << n << " nloop=" << (lcsTagLo & 0x7FFFu) << " prim=0x" << std::hex << ((lcsTagLo >> 47) & 0x7FFu)
+              << " regs=0x" << (hi & 0xFFFu) << std::dec;
+            for (uint32_t v = 0; v < 6u; ++v)
+            {
+                const uint8_t *q = pk + 16u + v * 48u;
+                float st[4];
+                uint32_t rgba[4], xyz[4];
+                std::memcpy(st, q, 16);
+                std::memcpy(rgba, q + 16, 16);
+                std::memcpy(xyz, q + 32, 16);
+                o << "\n[lcs-diag-strip]   v" << v << " st=" << st[0] << "," << st[1] << "," << st[2] << " rgba=" << rgba[0] << ","
+                  << rgba[1] << "," << rgba[2] << "," << rgba[3] << " x=" << (xyz[0] & 0xFFFFu) / 16.0 << " y=" << (xyz[1] & 0xFFFFu) / 16.0
+                  << " z=0x" << std::hex << (xyz[2] & 0xFFFFFFu) << " f=" << ((xyz[3] >> 4) & 0xFFu) << " adc=" << ((xyz[3] >> 15) & 1u)
+                  << " raw=" << xyz[0] << "," << xyz[1] << "," << xyz[2] << "," << xyz[3] << std::dec;
+            }
+            std::cerr << o.str() << std::endl;
+        }
+        if (false)
+        {
+            ++s_dumped;
+            const uint8_t *pk = m_xgkick.packet.data();
+            std::ostringstream o;
+            o << "[lcs-diag-xgk] #" << n << " bytes=" << m_xgkick.totalBytes << " src=0x" << std::hex << m_xgkick.sourceAddress;
+            uint32_t off = 0;
+            for (int t = 0; t < 4 && off + 16u <= m_xgkick.totalBytes; ++t)
+            {
+                uint64_t lo, hi;
+                std::memcpy(&lo, pk + off, 8);
+                std::memcpy(&hi, pk + off + 8, 8);
+                const uint32_t nloop = lo & 0x7FFFu, eop = (lo >> 15) & 1u, pre = (lo >> 46) & 1u;
+                const uint32_t prim = (lo >> 47) & 0x7FFu, flg = (lo >> 58) & 3u;
+                uint32_t nreg = (lo >> 60) & 0xFu;
+                if (nreg == 0u) nreg = 16u;
+                o << "\n[lcs-diag-xgk]   tag@" << std::dec << off << " nloop=" << nloop << " eop=" << eop << " pre=" << pre
+                  << " prim=0x" << std::hex << prim << " flg=" << flg << " nreg=" << std::dec << nreg << " regs=0x" << std::hex << hi;
+                off += 16u;
+                for (int q = 0; q < 3 && off + 16u <= m_xgkick.totalBytes; ++q)
+                {
+                    uint32_t w[4];
+                    float f[4];
+                    std::memcpy(w, pk + off + q * 16u, 16);
+                    std::memcpy(f, pk + off + q * 16u, 16);
+                    o << "\n[lcs-diag-xgk]     q" << q << ": " << std::hex << w[0] << " " << w[1] << " " << w[2] << " " << w[3]
+                      << " | " << f[0] << " " << f[1] << " " << f[2] << " " << f[3];
+                }
+                uint32_t dataQw = 0;
+                if (flg == 0u) dataQw = nloop * nreg;
+                else if (flg == 1u) dataQw = (nloop * nreg + 1u) / 2u;
+                else dataQw = nloop;
+                off += dataQw * 16u;
+                if (eop) break;
+            }
+            std::cerr << o.str() << std::endl;
+        }
+    }
+
+    g_lcsDiagGifBytes.fetch_add(m_xgkick.totalBytes, std::memory_order_relaxed);
     if (t_packetCapture)
     {
         const uint8_t *size = reinterpret_cast<const uint8_t *>(&m_xgkick.totalBytes);
@@ -1030,8 +1107,11 @@ void VU1Interpreter::finishXgkick()
     m_xgkick.active = false;
 }
 
+std::atomic<uint64_t> g_lcsDiagXgkicks{0}; // [lcs-diag] TEMPORARY
+
 void VU1Interpreter::startXgkick(uint32_t qwordAddress)
 {
+    g_lcsDiagXgkicks.fetch_add(1, std::memory_order_relaxed);
     if (m_unit != Unit::VU1 || !m_activeVuData || m_activeVuDataSize < 16u)
         return;
 
@@ -1260,8 +1340,37 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
     m_state.vf[0][1] = 0.0f;
     m_state.vf[0][2] = 0.0f;
     m_state.vf[0][3] = 1.0f;
+    // [lcs-diag] TEMPORARY: per-start-PC VU1 program histogram
+    extern std::atomic<uint64_t> g_lcsDiagXgkickDone;
+    extern std::atomic<uint64_t> g_lcsDiagGifBytes;
+    const uint64_t k0 = g_lcsDiagXgkickDone.load(), b0 = g_lcsDiagGifBytes.load(), c0 = m_cycle;
     if (!runRecompiled(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles))
         run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
+    if (m_unit == Unit::VU1)
+    {
+        struct Stat { uint64_t runs = 0, kicks = 0, bytes = 0, cycles = 0, cut = 0, maxCyc = 0; };
+        static std::map<uint32_t, Stat> s_stats;
+        static uint64_t s_total = 0;
+        Stat &st = s_stats[startPC & microAddressMask()];
+        ++st.runs;
+        st.kicks += g_lcsDiagXgkickDone.load() - k0;
+        st.bytes += g_lcsDiagGifBytes.load() - b0;
+        const uint64_t cyc = m_cycle - c0;
+        st.cycles += cyc;
+        st.maxCyc = std::max(st.maxCyc, cyc);
+        if (cyc >= maxCycles)
+            ++st.cut;
+        if ((++s_total % 150000u) == 0u)
+        {
+            std::ostringstream o;
+            o << "[lcs-diag-vuprog] after " << s_total << " runs:";
+            for (auto &[pc, v] : s_stats)
+                o << "\n[lcs-diag-vuprog]   pc=0x" << std::hex << pc << std::dec << " runs=" << v.runs << " kicks=" << v.kicks
+                  << " gifBytes=" << v.bytes << " avgCyc=" << (v.runs ? v.cycles / v.runs : 0) << " maxCyc=" << v.maxCyc << " cut=" << v.cut;
+            std::cerr << o.str() << std::endl;
+            s_stats.clear();
+        }
+    }
 }
 
 void VU1Interpreter::resume(uint8_t *vuCode, uint32_t codeSize,

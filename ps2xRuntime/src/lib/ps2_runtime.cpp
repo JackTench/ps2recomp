@@ -1,3 +1,6 @@
+#include <unistd.h> // [lcs-diag] TEMPORARY (profiler)
+#include <sys/syscall.h> // [lcs-diag] TEMPORARY (profiler)
+#include <dirent.h> // [lcs-diag] TEMPORARY (profiler)
 #include "ps2_runtime.h"
 #include "ps2_log.h"
 #include "ps2_stubs.h"
@@ -32,8 +35,40 @@
 #include <cstdlib>
 #include <memory>
 #include <thread>
+#include <csignal>
+#include <ucontext.h>
+#include <pthread.h>
 #include <unordered_map>
 #include <sstream>
+
+std::atomic<uint64_t> g_lcsDiagMscals{0};
+// [lcs-diag] TEMPORARY: sampling profiler storage (see PS2X_PROFILE)
+static constexpr uint32_t kLcsDiagProfMax = 60000u;
+static void *g_lcsDiagProf[kLcsDiagProfMax][24];
+static int g_lcsDiagProfDepth[kLcsDiagProfMax];
+static std::atomic<uint32_t> g_lcsDiagProfCount{0};
+static uintptr_t g_lcsDiagTextLo = 0, g_lcsDiagTextHi = 0;
+static void lcsDiagProfileSample(void *ucontextRaw)
+{
+    // Lock-free: record RIP, then scan the stack for words that point into the runner's text
+    // (approximate callers; no unwinder, so it is safe in a signal handler).
+    const uint32_t i = g_lcsDiagProfCount.fetch_add(1);
+    if (i >= kLcsDiagProfMax)
+        return;
+    const ucontext_t *uc = static_cast<const ucontext_t *>(ucontextRaw);
+    const uintptr_t rip = static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RIP]);
+    const uintptr_t *sp = reinterpret_cast<const uintptr_t *>(uc->uc_mcontext.gregs[REG_RSP]);
+    int depth = 0;
+    g_lcsDiagProf[i][depth++] = reinterpret_cast<void *>(rip);
+    for (int w = 0; w < 512 && depth < 24; ++w)
+    {
+        const uintptr_t v = sp[w];
+        if (v >= g_lcsDiagTextLo && v < g_lcsDiagTextHi)
+            g_lcsDiagProf[i][depth++] = reinterpret_cast<void *>(v);
+    }
+    g_lcsDiagProfDepth[i] = depth;
+} // [lcs-diag] TEMPORARY: VU1 MSCAL count
+extern std::atomic<int> g_lcsDiagGsLog;
 
 namespace ps2_stubs
 {
@@ -736,6 +771,7 @@ bool PS2Runtime::syncCoreSubsystems()
     m_memory.setGifArbiter(&m_gifArbiter);
     m_memory.setVu1MscalCallback([this](uint32_t startPC, uint32_t top, uint32_t itop)
                                  {
+        g_lcsDiagMscals.fetch_add(1, std::memory_order_relaxed); // [lcs-diag]
                                      R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
                                      if (!cpuContext)
                                      {
@@ -745,6 +781,39 @@ bool PS2Runtime::syncCoreSubsystems()
                                          (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
                                      m_vu1.state().tBitEnabled =
                                          (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+        {
+            // [lcs-diag] TEMPORARY: PS2X_LCS_VUDUMP=<vblank> records the inputs of 3000 VU1 MSCALs from that
+            // vblank on (code when it changes, state + data per call) to vu1_capture.bin for an offline benchmark.
+            static const uint64_t s_dumpAt = []()
+            { const char *v = std::getenv("PS2X_LCS_VUDUMP"); return v ? std::strtoull(v, nullptr, 10) : 0ull; }();
+            static std::FILE *s_dump = nullptr;
+            static uint32_t s_dumped = 0;
+            static uint64_t s_codeGen = ~0ull;
+            if (s_dumpAt != 0u && s_dumped < 3000u && m_eeScheduler && m_eeScheduler->currentVSyncTick() >= s_dumpAt)
+            {
+                if (!s_dump)
+                {
+                    s_dump = std::fopen("vu1_capture.bin", "wb");
+                    std::fwrite("VU1D", 1, 4, s_dump);
+                }
+                if (m_memory.getVU1CodeGeneration() != s_codeGen)
+                {
+                    s_codeGen = m_memory.getVU1CodeGeneration();
+                    const uint32_t type = 1;
+                    std::fwrite(&type, 4, 1, s_dump);
+                    std::fwrite(m_memory.getVU1Code(), 1, PS2_VU1_CODE_SIZE, s_dump);
+                }
+                const uint32_t rec[6] = {2u, startPC, top, itop, m_vu1.state().dBitEnabled ? 1u : 0u, m_vu1.state().tBitEnabled ? 1u : 0u};
+                std::fwrite(rec, 4, 6, s_dump);
+                std::fwrite(&m_vu1.state(), 1, sizeof(VU1State), s_dump);
+                std::fwrite(m_memory.getVU1Data(), 1, PS2_VU1_DATA_SIZE, s_dump);
+                if (++s_dumped == 3000u)
+                {
+                    std::fclose(s_dump);
+                    std::cerr << "[lcs-diag-vudump] wrote 3000 MSCALs at vblank " << m_eeScheduler->currentVSyncTick() << std::endl;
+                }
+            }
+        }
                                      m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                    m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                    m_gs, &m_memory, startPC, top, itop, 65536);
@@ -1898,7 +1967,20 @@ uint32_t PS2Runtime::guestMalloc(uint32_t size, uint32_t alignment)
 {
     std::lock_guard<std::mutex> lock(m_guestHeapMutex);
     ensureGuestHeapInitializedLocked();
-    return allocateGuestBlockLocked(size, alignment);
+    const uint32_t addr = allocateGuestBlockLocked(size, alignment);
+    {
+        // [lcs-diag] TEMPORARY: who allocates from the runtime guest heap, and where
+        static uint32_t s_logged = 0u;
+        if (s_logged < 60u)
+        {
+            ++s_logged;
+            const uint32_t pc = m_debugPc.load(std::memory_order_relaxed);
+            const uint32_t ra = m_debugRa.load(std::memory_order_relaxed);
+            std::cerr << "[lcs-diag-gmalloc] size=0x" << std::hex << size << " -> 0x" << addr << " heap=[0x" << m_guestHeapBase
+                      << ",0x" << m_guestHeapLimit << ") guestPc=0x" << pc << " guestRa=0x" << ra << std::dec << std::endl;
+        }
+    }
+    return addr;
 }
 
 uint32_t PS2Runtime::guestCalloc(uint32_t count, uint32_t size, uint32_t alignment)
@@ -2022,7 +2104,6 @@ uint32_t PS2Runtime::guestRealloc(uint32_t guestAddr, uint32_t newSize, uint32_t
     freeGuestBlockLocked(oldAddr);
     return newAddr;
 }
-
 
 void PS2Runtime::resetKernelScratchLocked()
 {
@@ -2289,6 +2370,14 @@ void PS2Runtime::Store16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
 
 void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint32_t value)
 {
+    if ((vaddr & 0x1FFFFFC0u) == 0x10001000u && std::getenv("PS2X_T2_TRACE")) // [lcs-diag] TEMPORARY: who writes T2?
+    {
+        std::ostringstream o;
+        o << std::hex << "[lcs-diag-t2st] vaddr=0x" << vaddr << " val=0x" << value << " pc=0x" << ctx->pc << " ra=0x" << getRegU32(ctx, 31);
+        for (int r = 1; r < 32; ++r)
+            o << " r" << std::dec << r << std::hex << "=" << getRegU32(ctx, r);
+        std::cerr << o.str() << std::endl;
+    }
     ps2TraceGuestWrite(rdram, vaddr, 4u, value, 0u, "WRITE32", ctx);
     try
     {
@@ -2573,7 +2662,7 @@ void PS2Runtime::run()
     // drawing on the game thread.
     {
         const char *asyncSetting = std::getenv("PS2X_GS_ASYNC");
-        if ((!asyncSetting || asyncSetting[0] != '0') && !ps2timing::deterministic())
+        if ((!asyncSetting || asyncSetting[0] != '0') && (!ps2timing::deterministic() || std::getenv("PS2X_DET_GSASYNC")))
         {
             auto backend = std::make_unique<GSCpuBackend>();
             backend->SetAsync(true);
@@ -2619,6 +2708,110 @@ void PS2Runtime::run()
             std::cerr << "Error during program execution: unknown exception" << std::endl;
         }
         gameThreadFinished.store(true, std::memory_order_release); });
+
+    // [lcs-diag] TEMPORARY: PS2X_PROFILE="<start vblank>:<seconds>" samples the game thread's stack at
+    // 1 kHz with SIGPROF + backtrace() and writes ps2x_profile.txt (raw addresses + maps) for offline symbolizing.
+    std::thread profilerThread;
+    std::atomic<bool> profilerStop{false};
+    if (const char *profileSpec = std::getenv("PS2X_PROFILE"); profileSpec && *profileSpec)
+    {
+        const uint64_t startVblank = std::strtoull(profileSpec, nullptr, 10);
+        const char *colon = std::strchr(profileSpec, ':');
+        const double seconds = colon ? std::atof(colon + 1) : 20.0;
+        const pthread_t target = gameThread.native_handle();
+        profilerThread = std::thread([this, &profilerStop, startVblank, seconds, target]()
+                                     {
+            {
+                // executable text range of the runner, for the stack scan
+                std::FILE *maps = std::fopen("/proc/self/maps", "r");
+                char line[512];
+                while (maps && std::fgets(line, sizeof(line), maps))
+                {
+                    unsigned long lo = 0, hi = 0;
+                    char perms[8] = {};
+                    if (std::sscanf(line, "%lx-%lx %7s", &lo, &hi, perms) == 3 && perms[2] == 'x' &&
+                        std::strstr(line, "ps2EntryRunner"))
+                    {
+                        if (!g_lcsDiagTextLo || lo < g_lcsDiagTextLo)
+                            g_lcsDiagTextLo = lo;
+                        if (hi > g_lcsDiagTextHi)
+                            g_lcsDiagTextHi = hi;
+                    }
+                }
+                if (maps)
+                    std::fclose(maps);
+            }
+            struct sigaction action{};
+            action.sa_sigaction = [](int, siginfo_t *, void *uc)
+            {
+                lcsDiagProfileSample(uc);
+            };
+            sigemptyset(&action.sa_mask);
+            action.sa_flags = SA_RESTART | SA_SIGINFO;
+            sigaction(SIGPROF, &action, nullptr);
+            while (!profilerStop.load() && m_eeScheduler->currentVSyncTick() < startVblank)
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            std::cerr << "[lcs-diag-prof] sampling from vblank " << m_eeScheduler->currentVSyncTick() << std::endl;
+            // PS2X_PROFILE_THREAD=<name>: sample that thread instead (found by name, e.g. GSThread).
+            pid_t namedTid = 0;
+            if (const char *name = std::getenv("PS2X_PROFILE_THREAD"); name && *name)
+            {
+                if (DIR *dir = opendir("/proc/self/task"))
+                {
+                    while (dirent *e = readdir(dir))
+                    {
+                        char path[96], comm[64] = {};
+                        std::snprintf(path, sizeof(path), "/proc/self/task/%s/comm", e->d_name);
+                        if (std::FILE *f = std::fopen(path, "r"))
+                        {
+                            // threads it spawned inherit the name: the oldest (lowest tid) is the one named
+                            if (std::fgets(comm, sizeof(comm), f) && std::strncmp(comm, name, std::strlen(name)) == 0)
+                            {
+                                const pid_t tid = static_cast<pid_t>(std::atoi(e->d_name));
+                                if (namedTid == 0 || tid < namedTid)
+                                    namedTid = tid;
+                            }
+                            std::fclose(f);
+                        }
+                    }
+                    closedir(dir);
+                }
+                std::cerr << "[lcs-diag-prof] thread " << name << " tid=" << namedTid << std::endl;
+            }
+            const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+            const uint64_t vb0 = m_eeScheduler->currentVSyncTick();
+            while (!profilerStop.load() && std::chrono::steady_clock::now() < end && g_lcsDiagProfCount.load() < kLcsDiagProfMax)
+            {
+                if (namedTid != 0)
+                    syscall(SYS_tgkill, getpid(), namedTid, SIGPROF);
+                else
+                    pthread_kill(target, SIGPROF);
+                std::this_thread::sleep_for(std::chrono::microseconds(1000));
+            }
+            const uint64_t vb1 = m_eeScheduler->currentVSyncTick();
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            FILE *out = std::fopen("ps2x_profile.txt", "w");
+            if (out)
+            {
+                std::fprintf(out, "vblanks %llu\n", static_cast<unsigned long long>(vb1 - vb0));
+                const uint32_t count = std::min<uint32_t>(g_lcsDiagProfCount.load(), kLcsDiagProfMax);
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    std::fprintf(out, "S");
+                    for (int d = 0; d < g_lcsDiagProfDepth[i]; ++d)
+                        std::fprintf(out, " %p", g_lcsDiagProf[i][d]);
+                    std::fprintf(out, "\n");
+                }
+                std::FILE *maps = std::fopen("/proc/self/maps", "r");
+                char line[512];
+                while (maps && std::fgets(line, sizeof(line), maps))
+                    std::fprintf(out, "M %s", line);
+                if (maps)
+                    std::fclose(maps);
+                std::fclose(out);
+            }
+            std::cerr << "[lcs-diag-prof] wrote " << g_lcsDiagProfCount.load() << " samples over " << (vb1 - vb0) << " vblanks" << std::endl; });
+    }
 
     uint64_t tick = 0;
     while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
@@ -2687,6 +2880,57 @@ void PS2Runtime::run()
             { m_debugUiDrawCallback(*this, m_debugUiUserData); };
         m_hostPlatform->present(view, drawUi);
         {
+            // [lcs-diag] TEMPORARY: PS2X_LCS_VRAMDUMP=<host frame> dumps framebuffer pages as PNGs once.
+            static const int s_dumpAt = []()
+            {
+                const char *value = std::getenv("PS2X_LCS_VRAMDUMP");
+                return value ? std::atoi(value) : 0;
+            }();
+            static int s_dumpFrame = 0;
+            if (s_dumpAt > 0 && ++s_dumpFrame == s_dumpAt)
+            {
+                const GSFrameReg f0 = m_gs.getContextFrame(0), f1 = m_gs.getContextFrame(1);
+                std::cerr << "[lcs-diag-vram] ctx0 fbp=" << f0.fbp << " fbw=" << f0.fbw << " psm=" << int(f0.psm)
+                          << " ctx1 fbp=" << f1.fbp << " fbw=" << f1.fbw << " psm=" << int(f1.psm)
+                          << " dispfb1=0x" << std::hex << m_memory.gs().dispfb1 << " dispfb2=0x" << m_memory.gs().dispfb2
+                          << " pmode=0x" << m_memory.gs().pmode << std::dec << std::endl;
+                auto dump = [&](uint32_t fbp, uint32_t fbw, uint32_t psm, const char *tag)
+                {
+                    const int w = 640, h = 448;
+                    std::vector<uint8_t> px(static_cast<size_t>(w) * h * 4u);
+                    for (int y = 0; y < h; ++y)
+                        for (int x = 0; x < w; ++x)
+                        {
+                            const uint32_t v = m_gs.ReadVram(psm, fbp * 32u, fbw ? fbw : 10u, x, y);
+                            uint8_t *c = &px[(static_cast<size_t>(y) * w + x) * 4u];
+                            if (psm == 0x02u || psm == 0x0Au)
+                            {
+                                c[0] = static_cast<uint8_t>((v & 31u) << 3);
+                                c[1] = static_cast<uint8_t>(((v >> 5) & 31u) << 3);
+                                c[2] = static_cast<uint8_t>(((v >> 10) & 31u) << 3);
+                            }
+                            else
+                            {
+                                c[0] = static_cast<uint8_t>(v);
+                                c[1] = static_cast<uint8_t>(v >> 8);
+                                c[2] = static_cast<uint8_t>(v >> 16);
+                            }
+                            c[3] = 255;
+                        }
+                    char name[96];
+                    std::snprintf(name, sizeof(name), "vram_%s_fbp%u_psm%u.png", tag, fbp, psm);
+                    ps2host::writePng(name, px.data(), w, h);
+                };
+                g_lcsDiagGsLog.store(20000);
+                dump(0u, 10u, 0u, "page");
+                dump(70u, 10u, 0u, "page");
+                dump(140u, 10u, 0u, "page");
+                dump(210u, 10u, 0u, "page");
+                dump(f0.fbp, f0.fbw, f0.psm, "ctx0");
+                dump(f1.fbp, f1.fbw, f1.psm, "ctx1");
+            }
+        }
+        {
             // PS2X_SCREENSHOT_EVERY=N saves the game picture to ps2x_shot_<frame>.png every N host
             // frames, for checking unattended runs (e.g. together with PS2X_PAD_SCRIPT).
             static const int s_shotEvery = []()
@@ -2714,6 +2958,9 @@ void PS2Runtime::run()
     {
         gameThread.join();
     }
+    profilerStop.store(true);
+    if (profilerThread.joinable())
+        profilerThread.join();
     ps2_control::setActive(nullptr);
 
     if (m_debugUiInitialized && m_debugUiShutdownCallback)

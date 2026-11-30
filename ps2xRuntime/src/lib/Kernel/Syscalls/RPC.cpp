@@ -1,3 +1,7 @@
+#include <cstring>
+#include <iomanip>
+#include <sstream>
+#include <map>
 #include "Common.h"
 #include "RPC.h"
 #include "../../ps2_iop_transport.h"
@@ -544,6 +548,41 @@ namespace ps2_syscalls
             request.endParameter = endParameter;
 
             iopResult = PS2IopTransport::handleRpc(runtime, rdram, ctx, request);
+            {
+                // [lcs-diag] TEMPORARY: trace RPCs per (sid, function)
+                static std::map<std::pair<uint32_t, uint32_t>, uint32_t> s_rpcCounts;
+                const uint32_t n = ++s_rpcCounts[{sid, rpcNum}];
+                if (n <= 8u || (n % 2000u) == 0u || (sid == 0x65686577u && rpcNum <= 2u) ||
+                    ((sid == 0x65686578u || sid == 0x65686579u) && (n <= 60u || (n % 50u) == 0u)))
+                {
+                    auto bytes = [&](uint32_t addr, uint32_t size) {
+                        std::ostringstream o;
+                        const uint8_t *p = getConstMemPtr(rdram, addr);
+                        for (uint32_t i = 0; p && i < std::min<uint32_t>(size, 16u); ++i)
+                            o << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(p[i]);
+                        return o.str();
+                    };
+                    RUNTIME_LOG("[lcs-diag-rpc] sid=0x" << std::hex << sid << " fn=0x" << rpcNum << " mode=0x" << mode
+                                << std::dec << " send=" << sendSize << ":" << bytes(sendBuf, sendSize)
+                                << " recvSize=" << receiveSize << " handled=" << iopResult.handled
+                                << " sig=" << iopResult.signalCompletion << " sigNowait=" << iopResult.signalNowaitCompletion
+                                << " recv=" << bytes(receiveBuffer, receiveSize) << " n=" << n);
+                    if (sid == 0x65686577u && rpcNum == 1u && n <= 8u)
+                    {
+                        // Walk 0x1F6CA0 (frame 0x50, ra@0x40) -> 0x2E6458 (0x40, ra@0x38) -> 0x2E5DA0 (0x30, ra@0x20).
+                        auto rd32 = [&](uint32_t addr) -> uint32_t {
+                            const uint8_t *p = getConstMemPtr(rdram, addr);
+                            uint32_t v = 0; if (p) std::memcpy(&v, p, 4); return v;
+                        };
+                        const uint32_t sp1 = getRegU32(ctx, 29);
+                        const uint32_t ra1 = rd32(sp1 + 0x40u), sp2 = sp1 + 0x50u;
+                        const uint32_t ra2 = rd32(sp2 + 0x38u), sp3 = sp2 + 0x40u;
+                        const uint32_t ra3 = rd32(sp3 + 0x20u);
+                        RUNTIME_LOG("[lcs-diag-rpc]   read chain ra1=0x" << std::hex << ra1 << " ra2=0x" << ra2
+                                    << " callerOf2E5DA0=0x" << ra3 << std::dec);
+                    }
+                }
+            }
 
             if (iopResult.signalNowaitCompletion &&
                 (mode & kSifRpcModeNowait) != 0u)

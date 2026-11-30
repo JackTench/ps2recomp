@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cfenv>
 #include <condition_variable>
@@ -13,6 +14,7 @@
 #include <thread>
 #include "ThreadNaming.h"
 #include <sstream>
+#include <vector>
 
 namespace
 {
@@ -1868,6 +1870,13 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     case GS_REG_TRXDIR:
     {
         m_trxdir = static_cast<uint32_t>(value & 0x3);
+        {
+            static int s_l2h = 0; // [lcs-diag] TEMPORARY
+            if (m_trxdir == 1u && s_l2h++ < 200)
+                std::cerr << "[lcs-diag-l2h] sbp=0x" << std::hex << m_bitbltbuf.sbp << " sbw=" << std::dec << int(m_bitbltbuf.sbw)
+                          << " spsm=0x" << std::hex << int(m_bitbltbuf.spsm) << std::dec << " ssa=" << m_trxpos.ssax << "," << m_trxpos.ssay
+                          << " rr=" << m_trxreg.rrw << "x" << m_trxreg.rrh << std::endl;
+        }
 
         if (m_backend)
         {
@@ -2009,8 +2018,37 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     recordRegisterDebugEventUnlocked(regAddr, value);
 }
 
+std::atomic<int> g_lcsDiagGsLog{0}; // [lcs-diag] TEMPORARY
+std::atomic<uint64_t> g_lcsDiagFlips{0}; // [lcs-diag] TEMPORARY: LCS display copies (one per game frame)
+
+// [lcs-diag] TEMPORARY: dump the 640x448 PSMCT32 page as PPM at post-processing stage changes.
+static void lcsDiagDumpPage(GS &gs, uint32_t fbp, int drawIndex, const char *tag, uint32_t bw = 10u)
+{
+    char name[96];
+    std::snprintf(name, sizeof(name), "stage_%05d_%s_fbp%u.ppm", drawIndex, tag, fbp);
+    FILE *f = std::fopen(name, "wb");
+    if (!f)
+        return;
+    std::fprintf(f, "P6\n640 448\n255\n");
+    std::vector<uint8_t> row(640 * 3);
+    for (uint32_t y = 0; y < 448; ++y)
+    {
+        for (uint32_t x = 0; x < 640; ++x)
+        {
+            const uint32_t v = gs.ReadVram(0u, fbp * 32u, bw, x, y);
+            row[x * 3 + 0] = static_cast<uint8_t>(v);
+            row[x * 3 + 1] = static_cast<uint8_t>(v >> 8);
+            row[x * 3 + 2] = static_cast<uint8_t>(v >> 16);
+        }
+        std::fwrite(row.data(), 1, row.size(), f);
+    }
+    std::fclose(f);
+}
+
+std::atomic<uint64_t> g_lcsDiagKickDraw{0}, g_lcsDiagKickNoDraw{0}; // [lcs-diag] TEMPORARY
 void GS::vertexKick(bool drawing)
 {
+    (drawing ? g_lcsDiagKickDraw : g_lcsDiagKickNoDraw).fetch_add(1, std::memory_order_relaxed);
     ++m_vtxCount;
     ++m_vtxIndex;
 
@@ -2060,10 +2098,69 @@ void GS::vertexKick(bool drawing)
     if (drawing && m_backend)
     {
         GSPrimitiveBatch batch = buildDrawBatch(needed);
+        {
+            // [lcs-diag] TEMPORARY: sun glare (unoccluded additive fan) capture / skip
+            const GSContext &c = batch.state.context;
+            const bool glare = m_prim.type == GS_PRIM_TRIFAN && m_prim.tme && m_prim.abe && c.tex0.tbp0 == 0x3518u &&
+                               (c.alpha & 0xFFFFFFFFFFull) == 0x8000000068ull && (c.test & 0x70000ull) == 0x30000ull;
+            static const bool s_skipGlare = std::getenv("PS2X_LCS_SKIPGLARE") != nullptr;
+            static const bool s_capture = std::getenv("PS2X_LCS_GLARECAP") != nullptr;
+            static int s_state = 0; // 0 armed, 1 captured pre-glare (waiting display copy), 2 done
+            if (s_capture && glare && s_state == 0 && batch.vertices[0].r >= 100 &&
+                std::fabs(batch.vertices[static_cast<size_t>(needed - 1)].x - batch.vertices[0].x) > 600.0f)
+            {
+                s_state = 1;
+                std::cerr << "[lcs-diag-glare] big glare rgba=" << int(batch.vertices[0].r) << "," << int(batch.vertices[0].g) << ","
+                          << int(batch.vertices[0].b) << " dumping" << std::endl;
+                lcsDiagDumpPage(*this, 140u, 1, "preglare");
+                g_lcsDiagGsLog.store(3000);
+            }
+            if (s_capture && s_state == 1 && c.frame.fbp == 0u && m_prim.type == GS_PRIM_SPRITE)
+            {
+                s_state = 2;
+                lcsDiagDumpPage(*this, 140u, 2, "final");
+            }
+            if (m_prim.type == GS_PRIM_SPRITE && c.frame.fbp == 0u && m_prim.tme && c.tex0.tbp0 == 0x1180u && batch.vertices[0].x == 0.0f)
+                g_lcsDiagFlips.fetch_add(1, std::memory_order_relaxed);
+            if (s_skipGlare && glare)
+                goto lcsSkipDraw;
+        }
+        if (g_lcsDiagGsLog.load(std::memory_order_relaxed) > 0)
+        {
+            // [lcs-diag] TEMPORARY: describe draws for one in-game frame
+            const int drawIndex = 20000 - g_lcsDiagGsLog.fetch_sub(1, std::memory_order_relaxed);
+            const GSContext &c = batch.state.context;
+            {
+                static uint64_t s_lastSig = ~0ull;
+                static int s_dumps = 0;
+                const uint64_t sig = (uint64_t(c.frame.fbp) << 48) ^ (uint64_t(c.tex0.tbp0) << 24) ^ (c.alpha & 0xFFFFFFFFFFull) ^ (uint64_t(m_prim.tme) << 62);
+                const bool interesting = (m_prim.tme && (c.tex0.tbp0 == 0u || c.tex0.tbp0 == 0x1180u || c.tex0.tbp0 == 0x3000u)) || c.frame.fbp != 140u;
+                if (sig != s_lastSig && interesting && s_dumps < 40)
+                {
+                    ++s_dumps;
+                    std::cerr << "[lcs-diag-stage] draw " << drawIndex << " dump" << std::endl;
+                    lcsDiagDumpPage(*this, 140u, drawIndex, "p140");
+                    lcsDiagDumpPage(*this, 0u, drawIndex, "p0");
+                    lcsDiagDumpPage(*this, 384u, drawIndex, "p384", 8u);
+                }
+                s_lastSig = sig;
+            }
+            const GSVertex &v0 = batch.vertices[0];
+            const GSVertex &vl = batch.vertices[static_cast<size_t>(std::max(0, needed - 1))];
+            std::cerr << "[lcs-diag-draw] prim=" << int(m_prim.type) << " tme=" << m_prim.tme << " abe=" << m_prim.abe
+                      << " fst=" << m_prim.fst << " ctxt=" << m_prim.ctxt << " fbp=" << c.frame.fbp << " fbmsk=0x" << std::hex
+                      << c.frame.fbmsk << " tbp=0x" << c.tex0.tbp0 << std::dec << " tbw=" << int(c.tex0.tbw) << " tpsm=0x" << std::hex
+                      << int(c.tex0.psm) << " tw/th=" << std::dec << int(c.tex0.tw) << "/" << int(c.tex0.th) << " tfx=" << int(c.tex0.tfx)
+                      << " tcc=" << int(c.tex0.tcc) << " cbp=0x" << std::hex << c.tex0.cbp << " cpsm=0x" << int(c.tex0.cpsm)
+                      << " alpha=0x" << c.alpha << " test=0x" << c.test << std::dec << " rgba0=" << int(v0.r) << "," << int(v0.g) << ","
+                      << int(v0.b) << "," << int(v0.a) << " xy0=" << v0.x << "," << v0.y << " xyN=" << vl.x << "," << vl.y
+                      << " uv0=" << v0.u << "," << v0.v << " z0=" << std::fixed << v0.z << std::defaultfloat << " zbp=" << c.zbuf.zbp << " zpsm=0x" << std::hex << int(c.zbuf.psm) << std::dec << " zmsk=" << c.zbuf.zmask << std::endl;
+        }
         updatePreferredDisplaySourceForDraw(batch);
         m_backend->Submit(batch);
         recordDrawDebugEventUnlocked(needed);
     }
+lcsSkipDraw:
 
     switch (m_prim.type)
     {

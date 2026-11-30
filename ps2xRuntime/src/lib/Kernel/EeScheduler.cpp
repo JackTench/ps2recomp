@@ -1,3 +1,7 @@
+#include <sstream>
+#include <map>
+#include <tuple>
+#include <set>
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_timing.h"
 #include "runtime/ps2_control.h"
@@ -15,6 +19,9 @@
 namespace
 {
     std::atomic<uint64_t> g_vsyncCount{0};
+    const bool s_diagIrqTrace = std::getenv("PS2X_IOP_THREADS") != nullptr; // [lcs-diag] TEMPORARY
+    const bool s_diagWatches = std::getenv("PS2X_LCS_WATCH") != nullptr; // [lcs-diag] TEMPORARY: RAM watches on the hot path
+    const bool s_noEieGate = std::getenv("PS2X_NO_EIE_GATE") != nullptr; // [lcs-diag] TEMPORARY
 
     // COP0 Status.EIE: the EE takes interrupts only while it is set (DI clears it, EI sets it).
     constexpr uint32_t kCop0StatusEie = 0x10000u;
@@ -197,6 +204,8 @@ void EeScheduler::run()
                 GuestThread *owner = &acquireInvocationThread();
                 GuestInvocation invocation = std::move(m_pendingInvocations.front());
                 m_pendingInvocations.pop_front();
+                if (s_diagIrqTrace && m_vsyncTick >= 1656u && m_vsyncTick < 1660u)
+                    std::cerr << "[lcs-diag-inv] start idle pc=0x" << std::hex << invocation.context.pc << std::dec << " at=" << m_eeCycle << std::endl;
                 owner->status = EeThreadStatus::Running;
                 m_currentThreadId = owner->id;
                 renewTimeSlice();
@@ -275,10 +284,12 @@ void EeScheduler::run()
         // context, which the EE only enters while Status.EIE is set: inside a DI ... EI critical
         // section they wait until the thread re-enables interrupts.
         if (!m_pendingInvocations.empty() && running->invocations.empty() &&
-            (running->activeContext().cop0_status & kCop0StatusEie) != 0u)
+            ((running->activeContext().cop0_status & kCop0StatusEie) != 0u || s_noEieGate))
         {
             GuestInvocation invocation = std::move(m_pendingInvocations.front());
             m_pendingInvocations.pop_front();
+            if (s_diagIrqTrace && m_vsyncTick >= 1656u && m_vsyncTick < 1660u)
+                std::cerr << "[lcs-diag-inv] start on th" << running->id << " pc=0x" << std::hex << invocation.context.pc << std::dec << " at=" << m_eeCycle << std::endl;
             if (getRegU32(&invocation.context, 29) == 0u)
             {
                 SET_GPR_U32(&invocation.context, 29, invocationStackTop());
@@ -420,6 +431,12 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
     return false;
 }
 
+std::string lcsDiagWritesNear(uint32_t lo, uint32_t hi); // [lcs-diag] ps2_iop_host.cpp
+extern std::atomic<uint64_t> g_lcsDiagVif1Ops[128];
+extern std::atomic<uint64_t> g_lcsDiagMscals;
+std::atomic<uint64_t> g_lcsFnCount[8]; // [lcs-diag] TEMPORARY: entries into instrumented guest functions
+extern std::atomic<uint64_t> g_lcsDiagXgkicks;
+
 void EeScheduler::accountCycles(uint32_t cycles) noexcept
 {
     advanceGuestCycles(cycles);
@@ -431,6 +448,281 @@ void EeScheduler::advanceGuestCycles(uint32_t cycles) noexcept
     if (ps2_control::Channel *control = ps2_control::active())
     {
         control->waitWhilePaused();
+    }
+    if (m_rdram && s_diagWatches)
+    {
+        // [lcs-diag] TEMPORARY: watch entity 0x1423090 (+0x00..+0x60) and list node 0x1376274 for changes.
+        {
+            struct Watch { uint32_t addr, size; uint8_t last[0x60]; bool init; };
+            static Watch s_w[2] = {{0x17a0000u, 0x4u, {}, false}, {0x179ffc0u, 0x4u, {}, false}};
+            static int s_logs = 0;
+            static uint32_t s_ring[32][2] = {};
+            static uint32_t s_ringPos = 0u;
+            if (GuestThread *t = currentThread())
+            {
+                const uint32_t cpc = t->activeContext().pc;
+                const uint32_t cra = static_cast<uint32_t>(_mm_extract_epi32(t->activeContext().r[31], 0));
+                const uint32_t prev = (s_ringPos + 31u) & 31u;
+                if (s_ring[prev][0] != cpc || s_ring[prev][1] != cra)
+                {
+                    s_ring[s_ringPos][0] = cpc;
+                    s_ring[s_ringPos][1] = cra;
+                    s_ringPos = (s_ringPos + 1u) & 31u;
+                }
+            }
+            for (Watch &w : s_w)
+            {
+                if (!w.init)
+                {
+                    std::memcpy(w.last, m_rdram + w.addr, w.size);
+                    w.init = true;
+                    continue;
+                }
+                if (std::memcmp(w.last, m_rdram + w.addr, w.size) != 0 && m_vsyncTick < 3600u) std::memcpy(w.last, m_rdram + w.addr, w.size);
+                else if (std::memcmp(w.last, m_rdram + w.addr, w.size) != 0 && s_logs < 400)
+                {
+                    ++s_logs;
+                    uint32_t pc = 0u, ra = 0u;
+                    if (GuestThread *t = currentThread())
+                    {
+                        pc = t->activeContext().pc;
+                        ra = static_cast<uint32_t>(_mm_extract_epi32(t->activeContext().r[31], 0));
+                    }
+                    std::ostringstream o;
+                    o << std::hex << "[lcs-diag-ewatch] vs=" << std::dec << m_vsyncTick << std::hex << " pc=0x" << pc << " ra=0x" << ra
+                      << " 0x" << w.addr << ":";
+                    for (uint32_t off = 0; off < w.size; off += 4)
+                    {
+                        uint32_t was, now;
+                        std::memcpy(&was, w.last + off, 4);
+                        std::memcpy(&now, m_rdram + w.addr + off, 4);
+                        if (was != now)
+                            o << " +" << off << " " << was << "->" << now;
+                    }
+                    o << " recent(pc/ra):";
+                    for (uint32_t k = 0; k < 32u; ++k)
+                    {
+                        const uint32_t e = (s_ringPos + k) & 31u;
+                        o << " " << s_ring[e][0] << "/" << s_ring[e][1];
+                    }
+                    if (s_logs <= 6)
+                    {
+                        o << "\n[lcs-diag-ewatch] dump 0x179ff80:";
+                        for (uint32_t off = 0; off < 0x100u; off += 4)
+                        {
+                            uint32_t v;
+                            std::memcpy(&v, m_rdram + 0x179ff80u + off, 4);
+                            o << (off % 32 == 0 ? "\n  " : " ") << v;
+                        }
+                    }
+                    std::cerr << o.str() << std::endl;
+                    std::memcpy(w.last, m_rdram + w.addr, w.size);
+                }
+            }
+        }
+        // [lcs-diag] TEMPORARY: who sets the cWorldStream singleton pointer at 0x3CEF78?
+        static uint32_t s_last = 0u;
+        static uint32_t s_logs = 0u;
+        uint32_t now;
+        std::memcpy(&now, m_rdram + 0x3cef78u, 4);
+        if (now != s_last && s_logs < 20u)
+        {
+            ++s_logs;
+            uint32_t pc = 0u, ra = 0u;
+            if (GuestThread *t = currentThread())
+            {
+                pc = t->activeContext().pc;
+                ra = static_cast<uint32_t>(_mm_extract_epi32(t->activeContext().r[31], 0));
+            }
+            std::ostringstream o;
+            o << std::hex << "[lcs-diag-wsptr] vs=" << std::dec << m_vsyncTick << std::hex << " pc=0x" << pc << " ra=0x" << ra
+              << " 0x3cef78: 0x" << s_last << " -> 0x" << now;
+            RUNTIME_LOG(o.str());
+            s_last = now;
+        }
+    }
+    if (m_rdram && s_diagWatches)
+    {
+        // [lcs-diag] TEMPORARY: watch pool descriptor 0x1FDFFE0 (16 bytes) and size-class entry 0x634250.
+        static uint32_t s_desc[5];
+        static bool s_init = false;
+        static uint32_t s_logs = 0u;
+        uint32_t now[5];
+        std::memcpy(now, m_rdram + 0x1fdffe0u, 16);
+        std::memcpy(now + 4, m_rdram + 0x634250u, 4);
+        if (!s_init || (s_logs < 200u && std::memcmp(now, s_desc, sizeof(now)) != 0))
+        {
+            if (s_init)
+            {
+                ++s_logs;
+                uint32_t pc = 0u, ra = 0u, sp = 0u;
+                if (GuestThread *t = currentThread())
+                {
+                    pc = t->activeContext().pc;
+                    ra = static_cast<uint32_t>(_mm_extract_epi32(t->activeContext().r[31], 0));
+                    sp = static_cast<uint32_t>(_mm_extract_epi32(t->activeContext().r[29], 0));
+                }
+                std::ostringstream o;
+                o << std::hex << "[lcs-diag-pool] vs=" << std::dec << m_vsyncTick << std::hex << " pc=0x" << pc << " ra=0x" << ra
+                  << " sp=0x" << sp << " desc=" << now[0] << " " << now[1] << " " << now[2] << " " << now[3] << " class59=" << now[4];
+                RUNTIME_LOG(o.str());
+            }
+            std::memcpy(s_desc, now, sizeof(now));
+            s_init = true;
+        }
+    }
+    if (m_rdram && s_diagWatches)
+    {
+        // [lcs-diag] TEMPORARY: watch LCS's shared "last CdStream read size" global (0x3D9AC0)
+        static uint32_t s_lastSize = 0u;
+        static uint32_t s_sizeLogs = 0u;
+        uint32_t cur;
+        std::memcpy(&cur, m_rdram + 0x3d9ac0u, 4);
+        if (cur != s_lastSize && s_sizeLogs < 3000u)
+        {
+            ++s_sizeLogs;
+            uint32_t pc = 0u, ra = 0u, tid = 0u, a0 = 0u, a1 = 0u, a2 = 0u;
+            if (GuestThread *t = currentThread())
+            {
+                const R5900Context &c = t->activeContext();
+                pc = c.pc;
+                ra = static_cast<uint32_t>(_mm_extract_epi32(c.r[31], 0));
+                a0 = static_cast<uint32_t>(_mm_extract_epi32(c.r[21], 0));
+                a1 = static_cast<uint32_t>(_mm_extract_epi32(c.r[22], 0));
+                a2 = static_cast<uint32_t>(_mm_extract_epi32(c.r[19], 0));
+                tid = static_cast<uint32_t>(t->id);
+            }
+            std::ostringstream o;
+            o << std::hex << "[lcs-diag-rdsize] vs=" << std::dec << m_vsyncTick << std::hex << " th=" << tid << " size 0x" << s_lastSize
+              << " -> 0x" << cur << " pc=0x" << pc << " ra=0x" << ra << " handle(s5)=0x" << a0 << " buf(s6)=0x" << a1 << " len(s3)=0x" << a2;
+            RUNTIME_LOG(o.str());
+            s_lastSize = cur;
+        }
+    }
+    if (m_rdram && s_diagWatches)
+    {
+        // [lcs-diag] TEMPORARY: watch the quadword at 0x1BE7EB8 (free-tree node that gets clobbered) and log
+        // every change with the guest pc/ra.
+        static uint8_t s_last[16];
+        static bool s_init = false;
+        static uint32_t s_logs = 0u;
+        constexpr uint32_t kWatch = 0x6738c0u; // cWorldStream +0x140 (pending read)
+        if (!s_init)
+        {
+            std::memcpy(s_last, m_rdram + kWatch, 16);
+            s_init = true;
+        }
+        else if (s_logs < 400u && std::memcmp(s_last, m_rdram + kWatch, 16) != 0)
+        {
+            ++s_logs;
+            uint32_t w[4];
+            std::memcpy(w, m_rdram + kWatch, 16);
+            uint32_t pc = 0u, ra = 0u, tid = 0u;
+            if (GuestThread *t = currentThread())
+            {
+                pc = t->activeContext().pc;
+                ra = static_cast<uint32_t>(_mm_extract_epi32(t->activeContext().r[31], 0));
+                tid = static_cast<uint32_t>(t->id);
+            }
+            std::ostringstream o;
+            o << std::hex << "[lcs-diag-watch] vs=" << std::dec << m_vsyncTick << " cyc=" << m_eeCycle << std::hex
+              << " th=" << tid << " pc=0x" << pc << " ra=0x" << ra << " now=" << w[0] << " " << w[1] << " " << w[2] << " " << w[3];
+            if (GuestThread *t = currentThread())
+            {
+                const R5900Context &c = t->activeContext();
+                auto reg = [&](int i) { return static_cast<uint32_t>(_mm_extract_epi32(c.r[i], 0)); };
+                auto rd = [&](uint32_t a) -> uint32_t {
+                    const uint32_t ph = a & 0x1FFFFFFFu;
+                    uint32_t v = 0xDEADDEADu;
+                    if (ph + 4u <= PS2_RAM_SIZE)
+                        std::memcpy(&v, m_rdram + ph, 4);
+                    return v;
+                };
+                const uint32_t seq = reg(17), sp = reg(29);
+                const uint32_t base = rd(seq + 4u);
+                o << "\n[lcs-diag-watch]   r16(dst)=0x" << reg(16) << " r17(seq)=0x" << seq << " r18(i)=0x" << reg(18)
+                  << " seq.flags/count=0x" << rd(seq) << " seq.base=0x" << base << " seq+8=0x" << rd(seq + 8u)
+                  << " off1a4=0x" << rd(sp + 0x1a4u) << " n(sp+4c)=0x" << rd(sp + 0x4cu)
+                  << " baseHdr(size,flags)=0x" << rd(base - 8u) << ",0x" << rd(base - 4u);
+                if (pc == 0x14f7b8u)
+                {
+                    o << "\n[lcs-diag-watch]   stack@0x" << sp << ":";
+                    for (uint32_t off = 0; off < 0xe0u; off += 4)
+                        o << ((off % 32u) == 0u ? "\n[lcs-diag-watch]     " : " ") << "+" << off << "=" << rd(sp + off);
+                    o << "\n[lcs-diag-watch]   regs:";
+                    for (int i = 2; i < 32; ++i)
+                        o << " r" << std::dec << i << std::hex << "=" << reg(i);
+                }
+            }
+            RUNTIME_LOG(o.str());
+            std::memcpy(s_last, w, 16);
+        }
+    }
+    {
+        // [lcs-diag] TEMPORARY: validate LCS's main heap free tree (root slot 0x634148) as the game runs and
+        // report the first moment it breaks.
+        static uint64_t s_nextCheck = 0u;
+        static bool s_reported = false;
+        if (s_diagWatches && !s_reported && m_eeCycle >= s_nextCheck && m_rdram)
+        {
+            s_nextCheck = m_eeCycle + 2000u;
+            auto rd = [&](uint32_t a) -> uint32_t {
+                const uint32_t p = a & 0x1FFFFFFFu;
+                uint32_t v = 0xDEADDEADu;
+                if (p + 4u <= PS2_RAM_SIZE)
+                    std::memcpy(&v, m_rdram + p, 4);
+                return v;
+            };
+            auto it = m_threads.find(1);
+            const uint32_t pc = it != m_threads.end() ? it->second.activeContext().pc : 0u;
+            const bool inAllocator = pc >= 0x14f600u && pc < 0x150700u;
+            if (!inAllocator && rd(0x634148u) != 0u)
+            {
+                std::vector<std::pair<uint32_t, uint32_t>> todo{{rd(0x634148u), 0x634148u}};
+                uint32_t count = 0u;
+                while (!todo.empty() && count < 2000u)
+                {
+                    const auto [n, from] = todo.back();
+                    todo.pop_back();
+                    if (n == 0u)
+                        continue;
+                    ++count;
+                    const uint32_t back = rd(n + 0x10u);
+                    if (n < 0x100000u || n >= 0x2000000u || back != from)
+                    {
+                        s_reported = true;
+                        const R5900Context &c = it->second.activeContext();
+                        std::ostringstream o;
+                        o << std::hex << "[lcs-diag-heapcheck] BROKEN at eeCycle=" << std::dec << m_eeCycle << " vs=" << m_vsyncTick
+                          << std::hex << " pc=0x" << pc << " ra=0x" << static_cast<uint32_t>(_mm_extract_epi32(c.r[31], 0))
+                          << " node=0x" << n << " fromSlot=0x" << from << " back=0x" << back << " parentNode=0x" << (from & ~0xFu) - 8u
+                          << "\n[lcs-diag-heapcheck] regs:";
+                        for (int i : {3, 4, 5, 6, 7, 8, 16, 17, 18, 19, 20, 21, 22, 29})
+                            o << " r" << std::dec << i << std::hex << "=0x" << static_cast<uint32_t>(_mm_extract_epi32(c.r[i], 0));
+                        o << "\n[lcs-diag-heapcheck] stack code ptrs:";
+                        const uint32_t sp = static_cast<uint32_t>(_mm_extract_epi32(c.r[29], 0));
+                        for (uint32_t off = 0; off < 0x300u; off += 4)
+                        {
+                            const uint32_t v = rd(sp + off);
+                            if (v >= 0x100000u && v < 0x3865f0u && (v & 3u) == 0u)
+                                o << " sp+" << off << "=0x" << v;
+                        }
+                        o << "\n[lcs-diag-heapcheck] stream struct(r17):";
+                        for (uint32_t off = 0; off < 0x18u; off += 4)
+                            o << " 0x" << rd(static_cast<uint32_t>(_mm_extract_epi32(c.r[17], 0)) + off);
+                        o << "\n[lcs-diag-heapcheck] slot owner words:";
+                        for (uint32_t off = 0; off < 0x20u; off += 4)
+                            o << " 0x" << rd((from & ~0x7u) - 8u + off);
+                        o << "\n[lcs-diag-heapcheck] IOP writes near slot:" << lcsDiagWritesNear((from & 0x1FFFFFFFu) - 0x10000u, (from & 0x1FFFFFFFu) + 0x10000u);
+                        o << "\n[lcs-diag-heapcheck] IOP writes over node 0x" << n << ":" << lcsDiagWritesNear(n & 0x1FFFFFFFu, (n & 0x1FFFFFFFu) + 0x18u);
+                        RUNTIME_LOG(o.str());
+                        break;
+                    }
+                    todo.push_back({rd(n + 8u), n + 8u});
+                    todo.push_back({rd(n + 0xCu), n + 0xCu});
+                }
+            }
+        }
     }
     const uint64_t elapsed = std::max<uint64_t>(1u, cycles);
     m_eeCycle += elapsed;
@@ -897,6 +1189,28 @@ int EeScheduler::createSemaphore(int initCount, int maxCount, uint32_t attr, uin
     semaphore.attr = attr;
     semaphore.option = option;
     m_semaphores.emplace(id, std::move(semaphore));
+    {
+        // [lcs-diag] TEMPORARY: who calls DelayThread (0x37E2B0)? It saves the caller's ra at sp+0x40.
+        const GuestThread *self = currentThread();
+        if (self && m_rdram)
+        {
+            const R5900Context &c = self->activeContext();
+            const uint32_t ra = getRegU32(&c, 31);
+            uint32_t caller = 0u, usec = 0u;
+            const uint32_t sp = getRegU32(&c, 29) & 0x1FFFFFFFu;
+            if (ra == 0x37E300u && sp + 0x44u <= PS2_RAM_SIZE)
+            {
+                std::memcpy(&caller, m_rdram + sp + 0x40u, 4);
+                usec = getRegU32(&c, 17);
+            }
+            static std::map<std::pair<uint32_t, uint32_t>, uint32_t> s_counts;
+            const uint32_t n = ++s_counts[{ra, caller}];
+            if (n == 1u || (n % 500u) == 0u)
+                RUNTIME_LOG("[lcs-diag-sema] create thread=" << self->id << " ra=0x" << std::hex << ra
+                            << " delayCaller=0x" << caller << std::dec << " usec=" << usec << " count=" << n
+                            << " vsync=" << m_vsyncTick);
+        }
+    }
     publishSnapshot();
     return id;
 }
@@ -988,6 +1302,14 @@ void EeScheduler::waitSemaphore(int id)
     }
     GuestThread *self = currentThread();
     assert(self != nullptr);
+    {
+        // [lcs-diag] TEMPORARY: first block per (thread, sema, caller)
+        static std::set<std::tuple<int, int, uint32_t>> s_seen;
+        const uint32_t ra = getRegU32(&self->activeContext(), 31);
+        if (s_seen.insert({self->id, id, ra}).second)
+            RUNTIME_LOG("[lcs-diag-sema] block thread=" << self->id << " sema=" << id << " ra=0x" << std::hex << ra << std::dec
+                        << " vsync=" << m_vsyncTick);
+    }
     object->waiters.push_back(self->id);
     blockCurrent(EeWaitState{EeWaitReason::Semaphore, EeSemaphoreWait{id}});
 }
@@ -1134,6 +1456,8 @@ int EeScheduler::setAlarm(uint16_t ticks,
     }
     m_alarms.emplace(id, EeAlarm{id, ticks, handler, argument, gp, sp});
     const uint64_t tickCount = ticks == 0u ? 1u : static_cast<uint64_t>(ticks);
+    if (std::getenv("PS2X_IOP_THREADS")) // [lcs-diag] TEMPORARY
+        std::cerr << "[lcs-diag-alarm] set id=" << id << " ticks=" << ticks << " at=" << m_eeCycle << " due=" << (m_eeCycle + tickCount * kAlarmTickCycles) << std::endl;
     scheduleEvent(m_eeCycle + tickCount * kAlarmTickCycles,
                   std::chrono::steady_clock::now() + std::chrono::microseconds(tickCount * kAlarmTickMicroseconds),
                   EeEvent{EeEventType::Alarm, static_cast<uint32_t>(id), 0});
@@ -1799,6 +2123,8 @@ void EeScheduler::applyPendingPreemption()
     m_timeSliceExpired = false;
 }
 
+static uint64_t g_lcsDiagTimerIrqs[4] = {}; // [lcs-diag] TEMPORARY
+
 void EeScheduler::processPendingEvents()
 {
     assertExecutor();
@@ -1809,6 +2135,9 @@ void EeScheduler::processPendingEvents()
     {
         if ((timerInterrupts & (1u << timer)) != 0u)
         {
+            ++g_lcsDiagTimerIrqs[timer]; // [lcs-diag] TEMPORARY
+            if (s_diagIrqTrace && m_vsyncTick >= 1656u && m_vsyncTick < 1660u)
+                std::cerr << "[lcs-diag-tirq] T" << timer << " at=" << m_eeCycle << " cur=" << m_currentThreadId << " pendInv=" << m_pendingInvocations.size() << std::endl;
             dispatchIrq(false, 9u + timer);
         }
     }
@@ -1951,6 +2280,68 @@ void EeScheduler::processEvent(const EeEvent &event)
     case EeEventType::VBlankStart:
         ++m_vsyncTick;
         g_vsyncCount.store(m_vsyncTick, std::memory_order_relaxed);
+        if (ps2timing::deterministic() && m_rdram && m_vsyncTick >= 600u && !std::getenv("PS2X_DET_NOHASH")) // [lcs-diag] TEMPORARY: RAM hash per vblank
+        {
+            uint64_t h[8] = {};
+            const uint64_t *w = reinterpret_cast<const uint64_t *>(m_rdram);
+            uint32_t firstMb = 0xffffffffu;
+            static uint64_t s_mb[32] = {};
+            std::ostringstream o;
+            o << "[lcs-diag-hash] vs=" << m_vsyncTick << std::hex;
+            for (uint32_t mb = 0; mb < 32u; ++mb)
+            {
+                uint64_t a = 0x9e3779b97f4a7c15ull;
+                for (uint32_t i = mb * 131072u; i < (mb + 1u) * 131072u; ++i)
+                    a = (a ^ w[i]) * 0x100000001b3ull;
+                if ((mb & 7u) == 0u) o << " ";
+                o << (a & 0xfu);
+                (void)firstMb; (void)h; s_mb[mb] = a;
+            }
+            std::cerr << o.str() << std::endl;
+        }
+        {
+            // [lcs-diag] TEMPORARY: PS2X_LCS_RAMDUMP=<vblank> writes EE RAM to ee_ram_<vblank>.bin once
+            static const uint64_t s_ramDumpAt = []() -> uint64_t {
+                const char *v = std::getenv("PS2X_LCS_RAMDUMP");
+                return v ? std::strtoull(v, nullptr, 10) : 0u;
+            }();
+            if (s_ramDumpAt != 0u && m_vsyncTick == s_ramDumpAt && m_rdram)
+            {
+                char name[64];
+                std::snprintf(name, sizeof(name), "ee_ram_%llu.bin", static_cast<unsigned long long>(m_vsyncTick));
+                if (FILE *f = std::fopen(name, "wb"))
+                {
+                    std::fwrite(m_rdram, 1, PS2_RAM_SIZE, f);
+                    std::fclose(f);
+                }
+                RUNTIME_LOG(std::string("[lcs-diag-ram] dumped ") + name);
+            }
+        }
+        {
+            extern std::atomic<uint64_t> g_lcsDiagFlips; // [lcs-diag] TEMPORARY: game frames per 60 vblanks
+            extern std::atomic<uint64_t> g_lcsDiagKickDraw, g_lcsDiagKickNoDraw;
+            static uint64_t s_lastFn[8] = {};
+            static uint64_t s_lastFlips = 0u, s_lastDraw = 0u, s_lastNoDraw = 0u;
+            if ((m_vsyncTick % 60u) == 0u)
+            {
+                const uint64_t f = g_lcsDiagFlips.load(std::memory_order_relaxed);
+                std::ostringstream o;
+                const uint64_t kd = g_lcsDiagKickDraw.load(), kn = g_lcsDiagKickNoDraw.load();
+                o << "[lcs-diag-fps] vs=" << m_vsyncTick << " frames/60vbl=" << (f - s_lastFlips) << " eeCycle=" << m_eeCycle
+                  << " vtxDraw=" << (kd - s_lastDraw) << " vtxNoDraw=" << (kn - s_lastNoDraw);
+                o << " fn[worldRender,instRender,buildChain,1ff9e0,1ff130,cull0,in1,part2]=";
+                for (int k = 0; k < 8; ++k)
+                {
+                    const uint64_t v = g_lcsFnCount[k].load();
+                    o << (v - s_lastFn[k]) << (k < 7 ? "," : "");
+                    s_lastFn[k] = v;
+                }
+                s_lastDraw = kd;
+                s_lastNoDraw = kn;
+                RUNTIME_LOG(o.str());
+                s_lastFlips = f;
+            }
+        }
         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
         m_runtime.gs().vsync(); // a presentation point in the GS command stream
         if ((m_vsyncTick & 1u) != 0u)
@@ -1964,6 +2355,170 @@ void EeScheduler::processEvent(const EeEvent &event)
         if (ps2_control::Channel *control = ps2_control::active())
         {
             control->onVBlank(m_vsyncTick);
+        }
+        if ((m_vsyncTick % 300u) == 0u)
+        {
+            // [lcs-diag] TEMPORARY: timers, INTC mask and threads
+            std::ostringstream o;
+            o << "[lcs-diag-timer] vs=" << m_vsyncTick << " eeCycle=" << m_eeCycle << " intcMask=0x" << std::hex << m_enabledIntcMask;
+            for (uint32_t t = 0; t < 4u; ++t)
+            {
+                const uint32_t base = 0x10000000u + t * 0x800u;
+                o << " T" << t << "{mode=0x" << m_runtime.memory().readIORegister(base + 0x10u)
+                  << " count=0x" << m_runtime.memory().readIORegister(base)
+                  << " comp=0x" << m_runtime.memory().readIORegister(base + 0x20u) << std::dec
+                  << " irqs=" << g_lcsDiagTimerIrqs[t] << std::hex << "}";
+            }
+            o << std::dec;
+            for (const auto &[tid, th] : m_threads)
+                o << " [th" << tid << " st=" << static_cast<int>(th.status) << " w=" << static_cast<int>(th.wait.reason)
+                  << " pc=0x" << std::hex << th.activeContext().pc << " st=0x" << th.activeContext().cop0_status << std::dec << " inv=" << th.invocations.size() << "]";
+            RUNTIME_LOG(o.str());
+            {
+                // [lcs-diag] TEMPORARY: VIF1/VU1 activity since the last report
+                static uint64_t s_lastOps[128] = {};
+                static uint64_t s_lastMscal = 0u, s_lastKick = 0u;
+                std::ostringstream v;
+                v << "[lcs-diag-vu] vs=" << m_vsyncTick << " mscal=" << (g_lcsDiagMscals.load() - s_lastMscal)
+                  << " xgkick=" << (g_lcsDiagXgkicks.load() - s_lastKick) << " vif1ops:";
+                s_lastMscal = g_lcsDiagMscals.load();
+                s_lastKick = g_lcsDiagXgkicks.load();
+                for (int op = 0; op < 128; ++op)
+                {
+                    const uint64_t now = g_lcsDiagVif1Ops[op].load();
+                    if (now != s_lastOps[op])
+                        v << " " << std::hex << "0x" << op << std::dec << "=" << (now - s_lastOps[op]);
+                    s_lastOps[op] = now;
+                }
+                RUNTIME_LOG(v.str());
+            }
+        }
+        {
+            // [lcs-diag] TEMPORARY: frame flip wait at 0x2B54A8 (loop until obj->state >= 2)
+            static uint32_t s_flipDumps = 0u;
+            auto it = m_threads.find(1);
+            if (it != m_threads.end() && s_flipDumps < 4u && (m_vsyncTick % 240u) == 0u)
+            {
+                const R5900Context &c = it->second.activeContext();
+                if (c.pc >= 0x2b5400u && c.pc < 0x2b54c0u)
+                {
+                    ++s_flipDumps;
+                    auto rd = [&](uint32_t a) -> uint32_t {
+                        const uint32_t ph = a & 0x1FFFFFFFu;
+                        uint32_t v = 0xDEADDEADu;
+                        if (m_rdram && ph + 4u <= PS2_RAM_SIZE)
+                            std::memcpy(&v, m_rdram + ph, 4);
+                        return v;
+                    };
+                    const uint32_t obj = static_cast<uint32_t>(_mm_extract_epi32(c.r[18], 0));
+                    std::ostringstream o;
+                    o << std::hex << "[lcs-diag-flip] vs=" << std::dec << m_vsyncTick << std::hex << " pc=0x" << c.pc << " obj=0x" << obj << ":";
+                    for (uint32_t off = 0; off < 0x30u; off += 4)
+                        o << " +" << off << "=" << rd(obj + off);
+                    o << " frames(gp+8e4)=" << rd(0x3d6ef0u + 0x8e4u) << " flag=" << rd(0x3d9a44u) << "\n[lcs-diag-flip] stack code ptrs:";
+                    {
+                        const uint32_t sp = static_cast<uint32_t>(_mm_extract_epi32(c.r[29], 0));
+                        for (uint32_t off = 0; off < 0x600u; off += 4)
+                        {
+                            const uint32_t v = rd(sp + off);
+                            if (v >= 0x100000u && v < 0x3865f0u && (v & 3u) == 0u)
+                                o << " sp+" << off << "=" << v;
+                        }
+                    }
+                    o << "\n[lcs-diag-flip] vblank subhandlers:";
+                    for (uint32_t i = 0; i < 8u; ++i)
+                        o << " [" << rd(0x60e540u + i * 4u) << " arg " << rd(0x670798u + i * 4u) << "]";
+                    RUNTIME_LOG(o.str());
+                }
+            }
+        }
+        {
+            // [lcs-diag] TEMPORARY: heap tree walk hang at 0x14F898 (tree remove 0x14F828)
+            static uint32_t s_heapDumps = 0u;
+            static uint64_t s_lastDump = 0u;
+            auto it = m_threads.find(1);
+            if (it != m_threads.end() && s_heapDumps < 3u && m_vsyncTick >= s_lastDump + 120u)
+            {
+                const R5900Context &c = it->second.activeContext();
+                if (c.pc >= 0x14f828u && c.pc < 0x14f920u)
+                {
+                    ++s_heapDumps;
+                    s_lastDump = m_vsyncTick;
+                    auto reg = [&](int i) { return static_cast<uint32_t>(_mm_extract_epi32(c.r[i], 0)); };
+                    auto rd = [&](uint32_t a) -> uint32_t {
+                        const uint32_t p = a & 0x1FFFFFFFu;
+                        uint32_t v = 0xDEADDEADu;
+                        if (m_rdram && p + 4u <= PS2_RAM_SIZE)
+                            std::memcpy(&v, m_rdram + p, 4);
+                        return v;
+                    };
+                    std::ostringstream o;
+                    o << std::hex << "[lcs-diag-heap] vs=" << std::dec << m_vsyncTick << std::hex << " pc=0x" << c.pc;
+                    for (int i : {2, 3, 4, 5, 6, 7, 8, 16, 17, 18, 29, 31})
+                        o << " r" << std::dec << i << std::hex << "=0x" << reg(i);
+                    const uint32_t sp = reg(29);
+                    o << "\n[lcs-diag-heap] stack code ptrs:";
+                    for (uint32_t off = 0; off < 0x200u; off += 4)
+                    {
+                        const uint32_t v = rd(sp + off);
+                        if (v >= 0x100000u && v < 0x3865f0u && (v & 3u) == 0u)
+                            o << " sp+" << off << "=0x" << v;
+                    }
+                    auto node = [&](const char *tag, uint32_t n) {
+                        o << "\n[lcs-diag-heap] " << tag << " 0x" << n << ":";
+                        for (uint32_t off = 0; off < 0x18u; off += 4)
+                            o << " +" << off << "=0x" << rd(n + off);
+                        o << " hdr(-8)=0x" << rd(n - 8u) << " hdr(-4)=0x" << rd(n - 4u);
+                    };
+                    o << "\n[lcs-diag-heap] heap obj 0x634140:";
+                    for (uint32_t off = 0; off < 0x40u; off += 4)
+                        o << " +" << off << "=0x" << rd(0x634140u + off);
+                    {
+                        // Walk the free tree from the root, flagging nodes outside the game's heap RAM.
+                        std::vector<std::pair<uint32_t, uint32_t>> todo{{rd(0x634148u), 0x634148u}};
+                        std::set<uint32_t> seen;
+                        uint32_t count = 0u;
+                        while (!todo.empty() && count < 4000u)
+                        {
+                            const auto [n, from] = todo.back();
+                            todo.pop_back();
+                            if (n == 0u)
+                                continue;
+                            ++count;
+                            const bool bad = n < 0x100000u || n >= 0x2000000u;
+                            if (bad || !seen.insert(n).second)
+                            {
+                                o << "\n[lcs-diag-heap] tree " << (bad ? "BAD" : "REVISIT") << " node 0x" << n << " reached from slot 0x" << from;
+                                node("  parent-slot-owner", from & ~0xFu);
+                                continue;
+                            }
+                            const uint32_t slot = rd(n + 0x10u);
+                            const uint32_t expectSlot = from;
+                            if (slot != expectSlot)
+                                o << "\n[lcs-diag-heap] tree node 0x" << n << " back-slot 0x" << slot << " != 0x" << expectSlot;
+                            todo.push_back({rd(n + 8u), n + 8u});
+                            todo.push_back({rd(n + 0xCu), n + 0xCu});
+                        }
+                        o << "\n[lcs-diag-heap] tree nodes visited " << std::dec << count << std::hex;
+                    }
+                    node("removing(a3)", reg(7));
+                    node("cur(a2)", reg(6));
+                    node("prev(t0)", reg(8));
+                    uint32_t n = reg(7) ? rd(reg(7) + 8u) : 0u;
+                    for (int step = 0; step < 8 && n; ++step)
+                    {
+                        node("chain", n);
+                        const uint32_t next = rd(n + 0xCu);
+                        if (next == n)
+                        {
+                            o << " (self loop)";
+                            break;
+                        }
+                        n = next;
+                    }
+                    RUNTIME_LOG(o.str());
+                }
+            }
         }
         writeGuestU32(m_vsyncFlagAddress, 1u);
         if (m_vsyncTickAddress != 0u)
@@ -2007,6 +2562,8 @@ void EeScheduler::processEvent(const EeEvent &event)
         }
         const EeAlarm alarm = it->second;
         m_alarms.erase(it);
+        if (std::getenv("PS2X_IOP_THREADS")) // [lcs-diag] TEMPORARY
+            std::cerr << "[lcs-diag-alarm] fire id=" << alarm.id << " at=" << m_eeCycle << std::endl;
         GuestInvocation invocation{};
         invocation.kind = GuestInvocationKind::Alarm;
         invocation.context.pc = alarm.handler;
@@ -2091,6 +2648,18 @@ void EeScheduler::waitForEvent()
     }
     const uint64_t timerCycles = m_runtime.memory().cyclesUntilNextEeTimerInterrupt();
     const bool hasTimerDeadline = timerCycles != std::numeric_limits<uint64_t>::max();
+    if (s_diagIrqTrace && m_vsyncTick >= 1656u && m_vsyncTick < 1658u) // [lcs-diag] TEMPORARY
+    {
+        std::ostringstream o;
+        o << "[lcs-diag-idle] at=" << m_eeCycle << " timerCycles=" << (hasTimerDeadline ? (long long)timerCycles : -1ll) << std::hex;
+        for (uint32_t t = 1; t < 3u; ++t)
+        {
+            const uint32_t base = 0x10000000u + t * 0x800u;
+            o << " T" << t << "{mode=0x" << m_runtime.memory().readIORegister(base + 0x10u) << " count=0x" << m_runtime.memory().readIORegister(base)
+              << " comp=0x" << m_runtime.memory().readIORegister(base + 0x20u) << "}";
+        }
+        std::cerr << o.str() << std::endl;
+    }
     if (m_deadlines.empty() && !hasTimerDeadline)
     {
         m_eventCv.wait(lock, [this]()
@@ -2124,7 +2693,7 @@ void EeScheduler::waitForEvent()
     }
 
     // Deterministic: idle time is skipped, the next deadline is reached at once.
-    const bool signaled = ps2timing::deterministic()
+    const bool signaled = (ps2timing::deterministic() && !std::getenv("PS2X_DET_HOSTIDLE"))
                               ? (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire))
                               : m_eventCv.wait_until(lock, hostDeadline, [this]()
                                                      { return !m_events.empty() ||

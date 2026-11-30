@@ -1,3 +1,4 @@
+#include <iostream>
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_address.h"
 #include "runtime/gs/gs_frontend.h"
@@ -297,6 +298,12 @@ PS2Memory::~PS2Memory()
         delete[] iop_ram;
         iop_ram = nullptr;
     }
+}
+
+static std::vector<uint32_t> &lcsDiagTagRecord() // [lcs-diag] TEMPORARY
+{
+    static std::vector<uint32_t> v;
+    return v;
 }
 
 bool PS2Memory::initialize(size_t ramSize)
@@ -1180,6 +1187,13 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
     {
         EeTimer &timer = m_eeTimers[timerIndex];
+        {
+            // [lcs-diag] TEMPORARY: T2 register writes
+            static const bool s_on = std::getenv("PS2X_T2_TRACE") != nullptr;
+            if (s_on && timerIndex == 2u)
+                std::cerr << "[lcs-diag-t2w] off=0x" << std::hex << timerOffset << " val=0x" << value << " mode=0x" << timer.mode
+                          << " count=0x" << timer.count << " comp=0x" << timer.compare << std::dec << std::endl;
+        }
         switch (timerOffset)
         {
         case kEeTimerCountOffset:
@@ -1344,6 +1358,22 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
             const uint32_t madr = ps2DmacAddressToEe(m_ioRegisters[channelBase + 0x10]);
             const uint32_t qwc = m_ioRegisters[channelBase + 0x20];
             m_dmaStartCount.fetch_add(1, std::memory_order_relaxed);
+            {
+                // [lcs-diag] TEMPORARY: DMA kicks per channel
+                static uint64_t s_kicks[16] = {};
+                const uint32_t ch = (channelBase - 0x10008000u) >> 12;
+                const uint64_t n = ++s_kicks[ch & 15u];
+                static uint64_t s_revKicks = 0;
+                const bool reverse = ch == 1u && (value & 1u) == 0u && (value & 0x100u) != 0u && s_revKicks++ < 200u;
+                const uint64_t lcsVs = gs().vsyncTick.load(std::memory_order_relaxed);
+                const bool window = lcsVs >= 2700u && lcsVs < 2704u;
+                if (n <= 6u || (n % 500u) == 0u || reverse || window)
+                {
+                    std::cerr << "[lcs-diag-dma] ch" << ch << " kick#" << n << std::hex << " chcr=0x" << value
+                              << " madr=0x" << m_ioRegisters[channelBase + 0x10] << " qwc=0x" << qwc
+                              << " tadr=0x" << m_ioRegisters[channelBase + 0x30] << std::dec << std::endl;
+                }
+            }
 
             if (tryProcessScratchpadDma(channelBase, value) || tryStartIpuDma(channelBase, value))
             {
@@ -1566,6 +1596,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             break;
                         }
 
+                        if (channelBase == 0x10009000u || channelBase == 0x10008000u || channelBase == 0x1000A000u)
+                            lcsDiagTagRecord().insert(lcsDiagTagRecord().end(),
+                                                      {static_cast<uint32_t>(chainBuf.size()), currentTagAddr, id, tagQwc, dataAddr});
                         if (transferTagData)
                             appendVifTagData(currentTagAddr);
 
@@ -1577,6 +1610,39 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             break;
                     }
 
+                    if (channelBase == 0x10009000u || channelBase == 0x10008000u || channelBase == 0x1000A000u)
+                    {
+                        static bool s_dumpedCh[3] = {false, false, false};
+                        const int dch = channelBase == 0x10008000u ? 0 : channelBase == 0x10009000u ? 1 : 2;
+                        if (!s_dumpedCh[dch] && gs().vsyncTick.load(std::memory_order_relaxed) > 2600u)
+                        {
+                            s_dumpedCh[dch] = true;
+                            if (FILE *f = std::fopen(dch == 2 ? "gif_chain.bin" : dch ? "vif1_chain.bin" : "vif0_chain.bin", "wb"))
+                            {
+                                std::fwrite(chainBuf.data(), 1, chainBuf.size(), f);
+                                std::fclose(f);
+                            }
+                            if (FILE *f = std::fopen(dch == 2 ? "gif_tags.bin" : dch ? "vif1_tags.bin" : "vif0_tags.bin", "wb"))
+                            {
+                                std::fwrite(lcsDiagTagRecord().data(), 4, lcsDiagTagRecord().size(), f);
+                                std::fclose(f);
+                            }
+                            std::cerr << "[lcs-diag-chain] dumped chain bytes=" << chainBuf.size() << " tags=" << lcsDiagTagRecord().size() / 5 << std::endl;
+                        }
+                        lcsDiagTagRecord().clear();
+                    }
+                    {
+                        // [lcs-diag] TEMPORARY: summarize VIF1 chains during the cutscene
+                        static int s_chainLogs = 0;
+                        if (channelBase == 0x10009000u && gs().vsyncTick.load(std::memory_order_relaxed) > 2400u && s_chainLogs < 60)
+                        {
+                            ++s_chainLogs;
+                            std::cerr << "[lcs-diag-chain] vs=" << gs().vsyncTick.load(std::memory_order_relaxed) << " tags=" << tagsProcessed
+                                      << (tagsProcessed >= kMaxChainTags ? " CAPPED" : "") << (stalled ? " STALLED" : "")
+                                      << " bytes=" << chainBuf.size() << std::hex << " endTag=0x" << tagAddr << " asp=" << asp
+                                      << std::dec << std::endl;
+                        }
+                    }
                     if (stalled)
                         m_stalledDrainChannel = channelBase;
                     m_ioRegisters[channelBase + 0x30] = tagAddr;

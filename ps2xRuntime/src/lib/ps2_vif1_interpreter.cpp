@@ -1,6 +1,9 @@
 // Based on Blackline Interactive implementation
 #include "runtime/ps2_memory.h"
+#include <atomic>
+std::atomic<uint64_t> g_lcsDiagVif1Ops[128]; // [lcs-diag] TEMPORARY: VIF1 command histogram
 #include <cstring>
+#include <cstdio>
 
 enum VIFCmd : uint8_t
 {
@@ -339,6 +342,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         uint16_t imm = cmd & 0xFFFF;
         uint8_t num = (cmd >> 16) & 0xFF;
         const bool irq = (cmd & 0x80000000u) != 0u;
+        g_lcsDiagVif1Ops[opcode & 0x7Fu].fetch_add(1, std::memory_order_relaxed); // [lcs-diag]
 
         // Track most-recent command for VIFn_CODE emulation.
         vif1_regs.code = cmd;

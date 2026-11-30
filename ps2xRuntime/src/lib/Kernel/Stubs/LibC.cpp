@@ -1,4 +1,7 @@
 #include "Common.h"
+#include <cstring>
+#include <iostream>
+#include <sstream>
 #include "LibC.h"
 #include "ps2_log.h"
 
@@ -561,6 +564,30 @@ namespace ps2_stubs
         if (format_addr != 0)
         {
             std::string rendered = formatPs2StringWithArgs(rdram, ctx, runtime, formatOwned.c_str(), 1);
+            if (rendered.find("mStreamSectorLen") != std::string::npos)
+            {
+                // [lcs-diag] TEMPORARY: dump cWorldStream (this = $s0 in StreamingCallback) on its error
+                auto rd = [&](uint32_t a) -> uint32_t {
+                    const uint32_t p = a & 0x1FFFFFFFu;
+                    uint32_t v = 0xDEADDEADu;
+                    if (p + 4u <= PS2_RAM_SIZE) std::memcpy(&v, rdram + p, 4);
+                    return v;
+                };
+                const uint32_t self = getRegU32(ctx, 16), sp = getRegU32(ctx, 29);
+                std::ostringstream o;
+                o << std::hex << "[lcs-diag-wstream] this=0x" << self << " ra=0x" << getRegU32(ctx, 31) << " sp=0x" << sp;
+                for (uint32_t off = 0x80; off < 0x160; off += 4)
+                    o << ((off % 32u) == 0u ? "\n[lcs-diag-wstream]   " : " ") << "+" << off << "=" << rd(self + off);
+                o << "\n[lcs-diag-wstream]   +200=" << rd(self + 0x200) << " +210=" << rd(self + 0x210) << " +328=" << rd(self + 0x328);
+                o << "\n[lcs-diag-wstream]   stack code ptrs:";
+                for (uint32_t off = 0; off < 0x300u; off += 4)
+                {
+                    const uint32_t v = rd(sp + off);
+                    if (v >= 0x100000u && v < 0x3865f0u && (v & 3u) == 0u)
+                        o << " sp+" << off << "=" << v;
+                }
+                std::cerr << o.str() << std::endl;
+            }
             if (rendered.size() > 2048)
             {
                 rendered.resize(2048);

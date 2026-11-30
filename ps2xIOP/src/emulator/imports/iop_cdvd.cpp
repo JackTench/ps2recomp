@@ -1,3 +1,4 @@
+#include <iostream>
 #include "iop_cdvd.h"
 
 #include "../core/iop_cpu.h"
@@ -9,7 +10,6 @@
 
 #include <algorithm>
 #include <cstdlib>
-#include <iostream>
 #include <ctime>
 #include <array>
 #include <cctype>
@@ -231,6 +231,13 @@ namespace ps2x::iop::detail
             const uint32_t a0 = cpu.gpr[4];
             const uint32_t a1 = cpu.gpr[5];
             const uint32_t a2 = cpu.gpr[6];
+            {
+                // [lcs-diag] TEMPORARY
+                static uint32_t s_cdvdCalls = 0u;
+                if (s_cdvdCalls++ < 30u)
+                    std::cerr << "[lcs-diag-cdvd] ordinal=" << ordinal << " a0=0x" << std::hex << a0 << " a1=0x" << a1
+                              << " a2=0x" << a2 << std::dec << std::endl;
+            }
 
             switch (ordinal)
             {
@@ -436,7 +443,7 @@ namespace ps2x::iop::detail
             static const bool deterministic = []()
             {
                 const char *v = std::getenv("PS2X_DETERMINISTIC");
-                return v && *v && *v != '0';
+                return v && *v && *v != '0' && !std::getenv("PS2X_DET_HOSTCLOCK");
             }();
             const std::time_t now = deterministic
                                         ? static_cast<std::time_t>(1136116800 + currentCycle / kIopClockHz) // 2006-01-01 12:00 UTC

@@ -72,6 +72,8 @@ namespace ps2x::iop::detail
         void terminateThreadsInRange(uint32_t base, uint32_t size);
 
         [[nodiscard]] size_t threadCount() const noexcept { return m_threads.size(); }
+        // [lcs-diag] TEMPORARY
+        [[nodiscard]] const std::map<int, IopThread> &diagThreads() const noexcept { return m_threads; }
         [[nodiscard]] bool inThread() const noexcept { return m_currentThread != nullptr; }
         // Priority of the thread now running, or -1 outside any thread.
         [[nodiscard]] int currentPriority() const noexcept

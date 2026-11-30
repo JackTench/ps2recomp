@@ -1,3 +1,6 @@
+#include <cstdint>
+#include <iostream>
+static uint64_t g_diagRuns[64], g_diagCyc[64]; // [lcs-diag] TEMPORARY
 #include "iop_emulator.h"
 #include "imports/iop_cdvd.h"
 #include "imports/iop_dmacman.h"
@@ -627,6 +630,26 @@ namespace ps2x::iop::detail
                         servicePendingGuestCallbacks();
                         timrman.serviceDue(totalCycles, *this);
                     }
+                    {
+                        // [lcs-diag] TEMPORARY: IOP thread states every 1/4 s of IOP time
+                        static uint64_t s_nextDump = 0u;
+                        static const bool s_on = std::getenv("PS2X_IOP_THREADS") != nullptr;
+                        if (s_on && totalCycles >= s_nextDump)
+                        {
+                            s_nextDump = totalCycles + kIopClockHz / 4u;
+                            std::ostringstream o;
+                            o << "[lcs-diag-iopth] cyc=" << totalCycles << " cdBusy=" << (cdvd.busyUntilCycle() > totalCycles ? cdvd.busyUntilCycle() - totalCycles : 0u) << std::hex;
+                            for (const auto &[tid, th] : kernel.diagThreads())
+                            {
+                                o << " [" << tid << " st=" << static_cast<int>(th.state) << " pc=0x" << th.cpu.pc << " ra=0x" << th.cpu.gpr[31]
+                                  << " w=" << th.waitId << " pr=" << th.priority << " runs=" << std::dec << g_diagRuns[tid & 63] << " cyc=" << g_diagCyc[tid & 63]
+                                  << std::hex << " sie=" << th.sliceEndedWithInterruptsOff << "]";
+                                g_diagRuns[tid & 63] = 0u;
+                                g_diagCyc[tid & 63] = 0u;
+                            }
+                            std::cerr << o.str() << std::endl;
+                        }
+                    }
                     IopThread *next = kernel.beginNextReady(totalCycles);
                     if (!next)
                     {
@@ -643,6 +666,8 @@ namespace ps2x::iop::detail
                     }
                     const uint64_t before = totalCycles;
                     runCpu(next->cpu, static_cast<uint32_t>(std::min<uint64_t>(kDefaultSlice, target - totalCycles)));
+                    ++g_diagRuns[next->id & 63];
+                    g_diagCyc[next->id & 63] += totalCycles - before;
                     kernel.endTimeslice(*next, kThreadReturnSentinel);
                     if (totalCycles == before)
                         ++totalCycles;
@@ -708,6 +733,8 @@ namespace ps2x::iop::detail
             const uint64_t giveUp = totalCycles + kIopClockHz; // a busy-looping thread must not hang the EE
             while (mustWait() && totalCycles < giveUp)
                 runCycles(kSliceCycles);
+            if (request.sid == 0x65686577u && request.function == 1u && std::getenv("PS2X_IOP_THREADS")) // [lcs-diag] TEMPORARY
+                std::cerr << "[lcs-diag-iorpc] cyc=" << totalCycles << " cdBusyFor=" << (cdvd.busyUntilCycle() > totalCycles ? cdvd.busyUntilCycle() - totalCycles : 0u) << std::endl;
             return rpc.handleRpc(request, *this);
         }
 

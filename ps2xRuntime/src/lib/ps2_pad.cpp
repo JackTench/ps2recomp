@@ -79,7 +79,7 @@ namespace
             return script;
         }();
         // Script times are seconds since start: host time, or emulated time (vblanks) when deterministic.
-        const double now = ps2timing::deterministic()
+        const double now = (ps2timing::deterministic() && !std::getenv("PS2X_DET_HOSTPAD"))
                                ? static_cast<double>(ps2timing::vsyncCount()) / 59.94
                                : std::chrono::duration<double>(std::chrono::steady_clock::now() - kRuntimeStart).count();
         return ps2_pad_script::stateAt(s_script, now);

@@ -1,3 +1,7 @@
+#include "runtime/ee_scheduler.h"
+#include <cstdio>
+#include <string>
+#include <sstream>
 #include "ps2_iop_host.h"
 
 #include "ps2_runtime.h"
@@ -147,8 +151,46 @@ bool PS2IopHostAdapter::readGuest(uint32_t address, void *destination, size_t si
     return true;
 }
 
+// [lcs-diag] TEMPORARY: ring of recent IOP->EE writes, dumped by the heap tree validator.
+struct LcsDiagWrite
+{
+    uint32_t address;
+    uint32_t size;
+    uint64_t seq;
+};
+static LcsDiagWrite g_lcsDiagWrites[512];
+static uint64_t g_lcsDiagWriteSeq = 0;
+void lcsDiagRecordWrite(uint32_t address, uint32_t size)
+{
+    const uint64_t i = g_lcsDiagWriteSeq++;
+    g_lcsDiagWrites[i % 512u] = {address, size, i};
+}
+std::string lcsDiagWritesNear(uint32_t lo, uint32_t hi)
+{
+    std::ostringstream o;
+    o << std::hex;
+    const uint64_t end = g_lcsDiagWriteSeq;
+    for (uint64_t i = end > 512u ? end - 512u : 0u; i < end; ++i)
+    {
+        const LcsDiagWrite &w = g_lcsDiagWrites[i % 512u];
+        const uint32_t a = w.address & 0x1FFFFFFFu;
+        if (a < hi && a + w.size > lo)
+            o << " #" << std::dec << (end - i) << std::hex << "ago[0x" << a << "+0x" << w.size << "]";
+    }
+    return o.str();
+}
+
 bool PS2IopHostAdapter::writeGuest(uint32_t address, const void *source, size_t size)
 {
+    lcsDiagRecordWrite(address, static_cast<uint32_t>(size));
+    {   // [lcs-diag] TEMPORARY: every IOP->EE write from vblank 2500 (load-scene corruption hunt)
+        const uint64_t vb = m_runtime.eeScheduler().currentVSyncTick();
+        static int s_n = 0;
+        if ((address & 0x1FFFFFFFu) <= 0x17a0000u && (address & 0x1FFFFFFFu) + size > 0x17a0000u)
+            std::fprintf(stderr, "[lcs-diag-iopw17a] addr=0x%x size=0x%zx vb=%llu\n", address, size, (unsigned long long)vb);
+        else if (vb >= 2500 && s_n++ < 4000)
+            std::fprintf(stderr, "[lcs-diag-iopw] addr=0x%x size=0x%zx vb=%llu\n", address, size, (unsigned long long)vb);
+    }
     if (!source && size != 0)
     {
         return false;
