@@ -2581,8 +2581,29 @@ void PS2Runtime::run()
         }
     }
 
-    // Rasterize on a GS thread so the EE keeps running while primitives are drawn; PS2X_GS_ASYNC=0 keeps
-    // drawing on the game thread.
+    // Renderer: the Vulkan GPU rasterizer by default. PS2X_GS=cpu (or software) selects the CPU
+    // renderer, which is also the fallback when the GPU cannot run the Vulkan one.
+    bool gpuRenderer = false;
+    {
+        const char *gsSetting = std::getenv("PS2X_GS");
+        const bool wantCpu = gsSetting && (std::strcmp(gsSetting, "cpu") == 0 || std::strcmp(gsSetting, "software") == 0 ||
+                                           std::strcmp(gsSetting, "sw") == 0);
+        if (!wantCpu)
+        {
+            auto backend = std::make_unique<GSVulkanBackend>();
+            std::string error;
+            if (backend->Create(error))
+            {
+                m_gs.setRasterBackend(std::move(backend));
+                gpuRenderer = true;
+            }
+            else
+                std::cerr << "[gs-vk] GPU rasterizer unavailable (" << error << "); using the CPU renderer" << std::endl;
+        }
+    }
+    // The CPU renderer draws on threads of its own so the EE keeps running (PS2X_GS_ASYNC=0 keeps
+    // drawing on the caller's thread).
+    if (!gpuRenderer)
     {
         const char *asyncSetting = std::getenv("PS2X_GS_ASYNC");
         if ((!asyncSetting || asyncSetting[0] != '0') && !ps2timing::deterministic())
@@ -2593,18 +2614,7 @@ void PS2Runtime::run()
             m_gs.setRasterBackend(std::move(backend));
         }
     }
-
-    // PS2X_GS=vulkan: rasterize on the GPU (falls back to the CPU renderer if the GPU cannot).
-    if (const char *gsSetting = std::getenv("PS2X_GS");
-        gsSetting && (std::strcmp(gsSetting, "vulkan") == 0 || std::strcmp(gsSetting, "vk") == 0))
-    {
-        auto backend = std::make_unique<GSVulkanBackend>();
-        std::string error;
-        if (backend->Create(error))
-            m_gs.setRasterBackend(std::move(backend));
-        else
-            std::cerr << "[gs-vk] GPU rasterizer unavailable (" << error << "); using the CPU renderer" << std::endl;
-    }
+    std::cerr << "[gs] renderer: " << (gpuRenderer ? "Vulkan (GPU)" : "CPU") << " (PS2X_GS=cpu selects the CPU renderer)" << std::endl;
 
     // The GS runs on its own thread: the EE queues GIF data and keeps going (PS2X_GS_THREAD=0 keeps it
     // on the game thread).
