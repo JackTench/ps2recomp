@@ -18,7 +18,7 @@ layout(std430, set = 0, binding = 1) readonly buffer Tables { uint tables[]; };
 struct Prim
 {
     double z0, z1, z2;
-    uint kind; // 0 triangle, 1 sprite
+    uint kind; // 0 triangle, 1 sprite, 2 single pixel (points, lines)
     uint state;
     int minX, minY, maxX, maxY;
     // triangle
@@ -667,7 +667,9 @@ void main()
         g_versioned = (p.epoch & 0x80000000u) != 0u;
         if (p.kind == 0u)
             drawTriangle(p, st, x, y);
-        else
+        else if (p.kind == 1u)
             drawSprite(p, st, x, y);
+        else // 2: one pixel of a point or line (GSVulkanBackend::submitPixels)
+            writePixel(st, x, y, p.spriteZ, unpackRgba(p.rgba0), p.fog & 0xFFu);
     }
 }

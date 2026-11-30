@@ -185,6 +185,10 @@ private:
     // primitive draws nothing at all.
     bool buildPrimitive(const GSPrimitiveBatch &batch, GpuPrim &prim, GpuState &state, PrimitivePages &pages, Fallback &fallback);
     void queuePrimitive(const GpuPrim &prim, const GpuState &state, const GSPrimitiveBatch &batch);
+    // Points and lines, as single-pixel primitives (kind 2) the shader writes like any other pixel:
+    // the pixels, z, colour and fog come from GSCpuBackend's point/Bresenham code, run here with the
+    // same arithmetic. False when the CPU has to draw it (target format or overlap).
+    bool submitPixels(const GSPrimitiveBatch &batch);
 
     // Runs the queued batch on the GPU and waits for it.
     void flushGpu(FlushReason reason = FlushReason::Explicit);
@@ -305,6 +309,7 @@ private:
 
     // Coverage and cost counters (PS2X_GS_STATS-style report every 600 presents).
     uint64_t m_snapshotPrims = 0, m_snapshotPages = 0;
+    uint64_t m_pixelPrimitives = 0, m_pixelsQueued = 0;
     uint64_t m_gpuPrims = 0, m_cpuPrims = 0, m_gpuBatches = 0, m_downloads = 0, m_presents = 0;
     uint64_t m_fallbacks[static_cast<size_t>(Fallback::Count)] = {};
     uint64_t m_flushes[static_cast<size_t>(FlushReason::Count)] = {};

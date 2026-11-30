@@ -1257,9 +1257,137 @@ void GSVulkanBackend::queuePrimitive(const GpuPrim &primIn, const GpuState &stat
             m_binPairs.emplace_back(ty * kTileGrid + tx, index);
 }
 
+bool GSVulkanBackend::submitPixels(const GSPrimitiveBatch &batch)
+{
+    GpuPrim box;
+    GpuState st;
+    PrimitivePages pages;
+    Fallback fallback;
+    if (!buildPrimitive(batch, box, st, pages, fallback))
+        return true; // draws nothing
+    if (!isTargetFormat(st.fpsm) || (pages.depthUsed && !isTargetFormat(st.zpsm)) ||
+        (pages.depthUsed && (pages.frame & pages.depth).any() &&
+         blocksOverlap(st.fpsm, st.fbp, st.fbw, &pages.target, 1, st.zpsm, st.zbp, st.fbw, pages.target)))
+        return false;
+    st.flags &= ~F_TME; // GSCpuBackend draws points and lines untextured
+
+    // The pixels, exactly as GSCpuBackend::DrawPrimitiveRows (points) and DrawLine produce them.
+    struct Pixel
+    {
+        int x, y;
+        uint32_t z, rgba, fog;
+    };
+    static thread_local std::vector<Pixel> pixels;
+    pixels.clear();
+    const GSDrawState &state = batch.state;
+    const auto &ctx = state.context;
+    const int ofx = ctx.xyoffset.ofx >> 4;
+    const int ofy = ctx.xyoffset.ofy >> 4;
+    auto pack = [](uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+    {
+        return static_cast<uint32_t>(r) | (static_cast<uint32_t>(g) << 8u) | (static_cast<uint32_t>(b) << 16u) |
+               (static_cast<uint32_t>(a) << 24u);
+    };
+    if (state.prim.type == GS_PRIM_POINT)
+    {
+        const GSVertex &v = batch.vertices[0];
+        pixels.push_back({static_cast<int>(v.x) - ofx, static_cast<int>(v.y) - ofy, static_cast<uint32_t>(v.z), pack(v.r, v.g, v.b, v.a),
+                          v.fog});
+    }
+    else
+    {
+        const GSVertex &v0 = batch.vertices[0];
+        const GSVertex &v1 = batch.vertices[1];
+        int x0 = static_cast<int>(v0.x) - ofx;
+        int y0 = static_cast<int>(v0.y) - ofy;
+        int x1 = static_cast<int>(v1.x) - ofx;
+        int y1 = static_cast<int>(v1.y) - ofy;
+        const int dx = std::abs(x1 - x0);
+        const int dy = -std::abs(y1 - y0);
+        const int sx = (x0 < x1) ? 1 : -1;
+        const int sy = (y0 < y1) ? 1 : -1;
+        int err = dx + dy;
+        int totalSteps = std::max(std::abs(x1 - x0), std::abs(y1 - y0));
+        if (totalSteps == 0)
+            totalSteps = 1;
+        int step = 0;
+        auto clampU8 = [](int v) { return static_cast<uint8_t>(std::clamp(v, 0, 255)); };
+        for (;;)
+        {
+            float t = static_cast<float>(step) / static_cast<float>(totalSteps);
+            uint8_t r, g, b, a;
+            if (state.prim.iip)
+            {
+                r = clampU8(static_cast<int>(v0.r + (v1.r - v0.r) * t));
+                g = clampU8(static_cast<int>(v0.g + (v1.g - v0.g) * t));
+                b = clampU8(static_cast<int>(v0.b + (v1.b - v0.b) * t));
+                a = clampU8(static_cast<int>(v0.a + (v1.a - v0.a) * t));
+            }
+            else
+            {
+                r = v1.r;
+                g = v1.g;
+                b = v1.b;
+                a = v1.a;
+            }
+            const double z = (v0.z + (v1.z - v0.z) * t);
+            const uint8_t fog = clampU8(static_cast<int>(v0.fog + (v1.fog - v0.fog) * t));
+            pixels.push_back({x0, y0, static_cast<uint32_t>(z), pack(r, g, b, a), fog});
+            if (x0 == x1 && y0 == y1)
+                break;
+            const int e2 = 2 * err;
+            if (e2 >= dy)
+            {
+                err += dy;
+                x0 += sx;
+            }
+            if (e2 <= dx)
+            {
+                err += dx;
+                y0 += sy;
+            }
+            ++step;
+        }
+    }
+
+    // The pages are those of the bounding box buildPrimitive took; nothing is sampled.
+    const PageSet written = pages.frame | pages.depth;
+    if ((written & m_batchRead).any())
+        flushGpu(FlushReason::Hazard);
+    ++m_pixelPrimitives;
+    for (const Pixel &px : pixels)
+    {
+        // WritePixel drops pixels outside the scissor; doing it here also keeps binning in range.
+        if (px.x < ctx.scissor.x0 || px.x > ctx.scissor.x1 || px.y < ctx.scissor.y0 || px.y > ctx.scissor.y1)
+            continue;
+        GpuPrim p{};
+        p.kind = 2u;
+        p.minX = p.maxX = px.x;
+        p.minY = p.maxY = px.y;
+        p.spriteZ = px.z;
+        p.rgba0 = px.rgba;
+        p.fog = px.fog;
+        queuePrimitive(p, st, batch);
+        m_primTexture.resize(m_batchPrims.size());
+        ++m_pixelsQueued;
+    }
+    m_batchWritten |= written;
+    return true;
+}
+
 void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
 {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    if (batch.state.prim.type == GS_PRIM_POINT || batch.state.prim.type == GS_PRIM_LINE || batch.state.prim.type == GS_PRIM_LINESTRIP)
+    {
+        if (submitPixels(batch))
+        {
+            ++m_gpuPrims;
+            if (m_ref)
+                m_ref->Submit(batch);
+            return;
+        }
+    }
     GpuPrim prim;
     GpuState state;
     PrimitivePages pages;
@@ -1736,7 +1864,7 @@ void GSVulkanBackend::reportStats()
               << " batches=" << m_gpuBatches << " submits=" << m_submits << " downloads=" << m_downloads << " slotWaits=" << m_slotWaits << " flushes[target,texture,capacity,cpu,explicit,hazard]="
               << m_flushes[0] << "," << m_flushes[1] << "," << m_flushes[2] << "," << m_flushes[3] << "," << m_flushes[4] << "," << m_flushes[5]
               << " rescued[target,feedback]=" << m_rescued[0] << "," << m_rescued[1] << " snapshotPrims=" << m_snapshotPrims
-              << " snapshotPages=" << m_snapshotPages << " versionedUploads=" << m_versionedUploads << " versionPages=" << m_versionPages;
+              << " snapshotPages=" << m_snapshotPages << " pixelPrimitives=" << m_pixelPrimitives << " pixels=" << m_pixelsQueued << " versionedUploads=" << m_versionedUploads << " versionPages=" << m_versionPages;
     for (size_t i = 1; i < static_cast<size_t>(Fallback::Count); ++i)
         if (m_fallbacks[i] != 0u)
             std::cerr << " " << fallbackName(i) << "=" << m_fallbacks[i];
