@@ -1,3 +1,4 @@
+#include "runtime/vu/ps2_vu_stream.h"
 #include "Common.h"
 #include "GS.h"
 #include "ps2_log.h"
@@ -796,6 +797,7 @@ namespace ps2_stubs
         mem.processPendingTransfers();
 
         ps2TraceGuestRangeWrite(rdram, dstAddr, totalImageBytes, "sceGsExecStoreImage", ctx);
+        ps2vustream::sync(); // the transfer above went through the VU1 stream
         runtime->gs().consumeLocalToHostBytes(dst, totalImageBytes);
         runtime->guestFree(pktAddr);
 

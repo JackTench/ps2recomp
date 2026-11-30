@@ -1,3 +1,4 @@
+#include "runtime/vu/ps2_vu_stream.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_address.h"
 #include "runtime/gs/gs_frontend.h"
@@ -588,9 +589,13 @@ const uint8_t *PS2Memory::mapVuMemory(uint32_t physAddr, uint32_t size, uint32_t
     }
     if (const uint8_t *ptr = mapRange(PS2_VU1_CODE_BASE, PS2_VU1_CODE_SIZE, m_vu1Code))
     {
+        ps2vustream::sync(ps2vustream::SyncSite::Vu1Memory); // VU1 memory belongs to the VU1 stream
         return ptr;
     }
-    return mapRange(PS2_VU1_DATA_BASE, PS2_VU1_DATA_SIZE, m_vu1Data);
+    const uint8_t *vu1Data = mapRange(PS2_VU1_DATA_BASE, PS2_VU1_DATA_SIZE, m_vu1Data);
+    if (vu1Data)
+        ps2vustream::sync(ps2vustream::SyncSite::Vu1Memory);
+    return vu1Data;
 }
 
 uint32_t PS2Memory::translateAddress(uint32_t virtualAddress)
@@ -772,6 +777,10 @@ uint32_t PS2Memory::read32(uint32_t address)
 
     if (isGsPrivReg(address))
     {
+        // PATH1/PATH2 packets on the VU1 stream can set CSR SIGNAL/FINISH and SIGLBLID (offset 0x1000
+        // up); the display registers below are only ever written by the EE (LCS writes them every frame).
+        if (((address - PS2_GS_PRIV_REG_BASE) & 0x1FFFu) >= 0x1000u)
+            ps2vustream::syncCsrRead();
         uint32_t off = address & 7;
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         if (regOff == kGsCsrRegOffset)
@@ -820,6 +829,10 @@ uint64_t PS2Memory::read64(uint32_t address)
 
     if (isGsPrivReg(address))
     {
+        // PATH1/PATH2 packets on the VU1 stream can set CSR SIGNAL/FINISH and SIGLBLID (offset 0x1000
+        // up); the display registers below are only ever written by the EE (LCS writes them every frame).
+        if (((address - PS2_GS_PRIV_REG_BASE) & 0x1FFFu) >= 0x1000u)
+            ps2vustream::syncCsrRead();
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         if (regOff == kGsCsrRegOffset)
         {
@@ -997,6 +1010,12 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
 
     if (isGsPrivReg(address))
     {
+        // PATH1/PATH2 packets on the VU1 stream can set CSR SIGNAL/FINISH and SIGLBLID (offset 0x1000
+        // up); the display registers below are only ever written by the EE (LCS writes them every frame).
+        // A CSR write only meets stream work through SIGNAL/FINISH (write 1 to clear), FLUSH or RESET.
+        if (((address - PS2_GS_PRIV_REG_BASE) & 0x1FFFu) >= 0x1000u &&
+            (((address - PS2_GS_PRIV_REG_BASE) & ~0x7u) != kGsCsrRegOffset || (static_cast<uint64_t>(value) & 0x303u) != 0u))
+            ps2vustream::sync(ps2vustream::SyncSite::GsPrivileged);
         uint32_t off = address & 7;
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         if (regOff == kGsCsrRegOffset)
@@ -1057,6 +1076,12 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
 
     if (isGsPrivReg(address))
     {
+        // PATH1/PATH2 packets on the VU1 stream can set CSR SIGNAL/FINISH and SIGLBLID (offset 0x1000
+        // up); the display registers below are only ever written by the EE (LCS writes them every frame).
+        // A CSR write only meets stream work through SIGNAL/FINISH (write 1 to clear), FLUSH or RESET.
+        if (((address - PS2_GS_PRIV_REG_BASE) & 0x1FFFu) >= 0x1000u &&
+            (((address - PS2_GS_PRIV_REG_BASE) & ~0x7u) != kGsCsrRegOffset || (static_cast<uint64_t>(value) & 0x303u) != 0u))
+            ps2vustream::sync(ps2vustream::SyncSite::GsPrivileged);
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         if (regOff == kGsCsrRegOffset)
         {
@@ -1173,8 +1198,20 @@ void PS2Memory::write128(uint32_t address, __m128i value)
     }
 }
 
+namespace
+{
+    // GIF and VIF1 registers and the VIF1 FIFO reflect (and steer) VU1 stream work.
+    inline bool isVu1StreamRegister(uint32_t address)
+    {
+        return (address >= 0x10003000u && address < 0x10003100u) || (address >= 0x10003C00u && address < 0x10003E00u) ||
+               (address >= 0x10005000u && address < 0x10006000u);
+    }
+}
+
 bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 {
+    if (isVu1StreamRegister(address))
+        ps2vustream::sync(ps2vustream::SyncSite::StreamRegister);
     size_t timerIndex = 0u;
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
@@ -1211,6 +1248,12 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
     if (isGsPrivReg(address))
     {
+        // PATH1/PATH2 packets on the VU1 stream can set CSR SIGNAL/FINISH and SIGLBLID (offset 0x1000
+        // up); the display registers below are only ever written by the EE (LCS writes them every frame).
+        // A CSR write only meets stream work through SIGNAL/FINISH (write 1 to clear), FLUSH or RESET.
+        if (((address - PS2_GS_PRIV_REG_BASE) & 0x1FFFu) >= 0x1000u &&
+            (((address - PS2_GS_PRIV_REG_BASE) & ~0x7u) != kGsCsrRegOffset || (static_cast<uint64_t>(value) & 0x303u) != 0u))
+            ps2vustream::sync(ps2vustream::SyncSite::GsPrivileged);
         // NB: unreachable from write8/16/32/64 today since those all funnel IO
         // register writes through addresses in PS2_IO_BASE's range, which is
         // disjoint from PS2_GS_PRIV_REG_BASE; kept correct for direct callers.
@@ -2245,7 +2288,12 @@ void PS2Memory::processPendingTransfers()
     m_pendingVif1Transfers.clear();
 
     if (m_gifArbiter)
-        m_gifArbiter->drain();
+    {
+        if (ps2vustream::queueing())
+            ps2vustream::pushArbiterDrain();
+        else
+            m_gifArbiter->drain();
+    }
 
     static constexpr uint32_t GIF_CHANNEL = 0x1000A000;
     static constexpr uint32_t VIF0_CHANNEL = 0x10008000;
@@ -2332,6 +2380,11 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t 
 {
     if (!data || sizeBytes < 16)
         return;
+    if (ps2vustream::queueing())
+    {
+        ps2vustream::pushGif(static_cast<uint8_t>(pathId), data, sizeBytes, drainImmediately, path2DirectHl);
+        return;
+    }
 
     if (pathId == GifPathId::Path3)
     {
@@ -2388,6 +2441,8 @@ void PS2Memory::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 
 bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint32_t chcr)
 {
+    if (ps2vustream::queueing())
+        return false; // the GIF goes through the VU1 stream, in order
     static constexpr uint32_t GIF_CHANNEL = 0x1000A000u;
     static constexpr uint32_t D_STAT = 0x1000E010u;
     static constexpr uint32_t D_CTRL = 0x1000E000u;
@@ -2584,6 +2639,8 @@ bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint3
 
 bool PS2Memory::tryProcessNativeGifPackedChain(GS &gs, uint32_t tadr, uint32_t chcr)
 {
+    if (ps2vustream::queueing())
+        return false; // the GIF goes through the VU1 stream, in order
     static constexpr uint32_t GIF_CHANNEL = 0x1000A000u;
     static constexpr uint32_t D_STAT = 0x1000E010u;
     static constexpr uint32_t D_CTRL = 0x1000E000u;
@@ -2671,6 +2728,8 @@ int PS2Memory::pollDmaRegisters()
 
 uint32_t PS2Memory::readIORegister(uint32_t address)
 {
+    if (isVu1StreamRegister(address))
+        ps2vustream::sync(ps2vustream::SyncSite::StreamRegister);
     size_t timerIndex = 0u;
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
@@ -2693,6 +2752,10 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
 
     if (isGsPrivReg(address))
     {
+        // PATH1/PATH2 packets on the VU1 stream can set CSR SIGNAL/FINISH and SIGLBLID (offset 0x1000
+        // up); the display registers below are only ever written by the EE (LCS writes them every frame).
+        if (((address - PS2_GS_PRIV_REG_BASE) & 0x1FFFu) >= 0x1000u)
+            ps2vustream::syncCsrRead();
         // NB: unreachable from read8/16/32/64 today, same reasoning as the write
         // path above; kept correct for direct callers.
         const uint32_t off = address & 7u;

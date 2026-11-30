@@ -1,4 +1,5 @@
 // Based on Blackline Interactive implementation
+#include "runtime/vu/ps2_vu_stream.h"
 #include "runtime/ps2_memory.h"
 #include <cstring>
 
@@ -299,6 +300,13 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 {
     if (sizeBytes == 0u)
         return;
+    if (ps2vustream::queueing())
+    {
+        // Runs on the VU1 stream thread, in order with the GIF traffic around it.
+        if (!ps2vustream::pushVif1(data, sizeBytes))
+            ps2vustream::runInPlace([&]() { processVIF1Data(data, sizeBytes); });
+        return;
+    }
 
     uint32_t pos = 0;
 

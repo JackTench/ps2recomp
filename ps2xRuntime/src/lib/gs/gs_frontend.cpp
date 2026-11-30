@@ -1,4 +1,6 @@
 #include "runtime/gs/gs_frontend.h"
+#include "runtime/gs/gs_stream.h"
+#include "runtime/vu/ps2_vu_stream.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "ps2_log.h"
 #include "runtime/ps2_memory.h"
@@ -178,6 +180,12 @@ struct GSThreadState
     static void applyEeVisibleRegister(GS &gs, uint8_t reg, uint64_t value);
     // Runs the backend's presentation for `request` and stores the frame for the presenter.
     static void present(GS &gs, const GSPresentationRequest &request);
+    // GS::vsync with display registers captured by the caller (gsVsyncWithRegisters).
+    static void vsyncWith(GS &gs, const uint64_t regs[8])
+    {
+        if (gs.m_thread)
+            gs.m_thread->push(Cmd::Vsync, {}, reinterpret_cast<const uint8_t *>(regs), 8u * sizeof(uint64_t));
+    }
 
     static size_t recordBytes(uint32_t payloadBytes)
     {
@@ -982,6 +990,11 @@ void GS::drain()
         m_thread->drain();
 }
 
+void gsVsyncWithRegisters(GS &gs, const uint64_t regs[8])
+{
+    GSThreadState::vsyncWith(gs, regs);
+}
+
 void GS::vsync()
 {
     if (!m_thread || !m_privRegs)
@@ -1055,6 +1068,7 @@ void GSThreadState::prescanEeVisible(GS &gs, const uint8_t *data, uint32_t sizeB
 
 void GSThreadState::applyEeVisibleRegister(GS &gs, uint8_t reg, uint64_t value)
 {
+    ps2vustream::noteStreamSignal(reg);
     GSRegisters *const m_privRegs = gs.m_privRegs;
     if (!m_privRegs)
         return;
@@ -1950,6 +1964,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     {
         if (m_privRegs && !t_onGsWorker)
         {
+            ps2vustream::noteStreamSignal(regAddr);
             uint32_t id = static_cast<uint32_t>(value & 0xFFFFFFFF);
             uint32_t mask = static_cast<uint32_t>(value >> 32);
             uint32_t lo = static_cast<uint32_t>(m_privRegs->siglblid & 0xFFFFFFFF);
@@ -1967,13 +1982,17 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
             m_backend->Sync(GSSyncReason::Finish);
         }
         if (m_privRegs && !t_onGsWorker)
+        {
+            ps2vustream::noteStreamSignal(regAddr);
             m_privRegs->csr.fetch_or(0x2);
+        }
         break;
     }
     case GS_REG_LABEL:
     {
         if (m_privRegs && !t_onGsWorker)
         {
+            ps2vustream::noteStreamSignal(regAddr);
             uint32_t id = static_cast<uint32_t>(value & 0xFFFFFFFF);
             uint32_t mask = static_cast<uint32_t>(value >> 32);
             uint32_t hi = static_cast<uint32_t>(m_privRegs->siglblid >> 32);

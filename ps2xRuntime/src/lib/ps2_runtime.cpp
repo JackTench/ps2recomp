@@ -1,3 +1,4 @@
+#include "runtime/vu/ps2_vu_stream.h"
 #include "ps2_runtime.h"
 #include "ps2_log.h"
 #include "ps2_stubs.h"
@@ -718,6 +719,9 @@ bool PS2Runtime::isIopMemoryRange(uint32_t address, size_t size) const
 
 bool PS2Runtime::syncCoreSubsystems()
 {
+    // Kernel HLE calls this before driving the GS directly: everything queued on the VU1 stream
+    // reaches the GS first.
+    ps2vustream::sync();
     uint8_t *const rdram = m_memory.getRDRAM();
     uint8_t *const gsVram = m_memory.getGSVRAM();
     if (!rdram || !gsVram)
@@ -741,14 +745,19 @@ bool PS2Runtime::syncCoreSubsystems()
                                      {
                                          cpuContext = &m_cpuContext;
                                      }
-                                     m_vu1.state().dBitEnabled =
-                                         (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
-                                     m_vu1.state().tBitEnabled =
-                                         (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+                                     // On the VU1 stream thread: FBRST as queued with the data, and no VPU_STAT
+                                     // update (a D/T stop there is reported; see ps2_vu_stream.h).
+                                     const bool streamWorker = ps2vustream::onWorker();
+                                     const uint32_t fbrst = streamWorker ? ps2vustream::streamFbrst() : cpuContext->vu0_fbrst;
+                                     m_vu1.state().dBitEnabled = (fbrst & (1u << 10)) != 0u;
+                                     m_vu1.state().tBitEnabled = (fbrst & (1u << 11)) != 0u;
                                      m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                    m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                    m_gs, &m_memory, startPC, top, itop, 65536);
-                                     cpuContext->vu0_vpu_stat =
+                                     if (streamWorker)
+                                         ps2vustream::reportStop(m_vu1.state().stoppedByD, m_vu1.state().stoppedByT);
+                                     else
+                                         cpuContext->vu0_vpu_stat =
                                          (cpuContext->vu0_vpu_stat & ~0x0600u) |
                                          (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
                                          (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
@@ -759,14 +768,17 @@ bool PS2Runtime::syncCoreSubsystems()
                                      {
                                          cpuContext = &m_cpuContext;
                                      }
-                                     m_vu1.state().dBitEnabled =
-                                         (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
-                                     m_vu1.state().tBitEnabled =
-                                         (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+                                     const bool streamWorker = ps2vustream::onWorker();
+                                     const uint32_t fbrst = streamWorker ? ps2vustream::streamFbrst() : cpuContext->vu0_fbrst;
+                                     m_vu1.state().dBitEnabled = (fbrst & (1u << 10)) != 0u;
+                                     m_vu1.state().tBitEnabled = (fbrst & (1u << 11)) != 0u;
                                      m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                   m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                   m_gs, &m_memory, top, itop, 65536);
-                                     cpuContext->vu0_vpu_stat =
+                                     if (streamWorker)
+                                         ps2vustream::reportStop(m_vu1.state().stoppedByD, m_vu1.state().stoppedByT);
+                                     else
+                                         cpuContext->vu0_vpu_stat =
                                          (cpuContext->vu0_vpu_stat & ~0x0600u) |
                                          (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
                                          (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
@@ -2599,6 +2611,14 @@ void PS2Runtime::run()
     if (const char *t = std::getenv("PS2X_GS_THREAD"); !t || t[0] != '0')
         m_gs.startThread();
 
+    // VIF1, VU1 and the GIF run on a thread of their own, ahead of the GS thread (PS2X_VU_THREAD=0
+    // keeps them on the game thread).
+    if (const char *t = std::getenv("PS2X_VU_THREAD"); !t || t[0] != '0')
+        ps2vustream::start(m_memory, m_gs, m_gifArbiter, [this]()
+                           {
+            const R5900Context *context = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
+            return (context ? context : &m_cpuContext)->vu0_fbrst; });
+
     std::thread gameThread([&]()
                            {
         ThreadNaming::SetCurrentThreadName("GameThread");
@@ -2714,6 +2734,7 @@ void PS2Runtime::run()
     {
         gameThread.join();
     }
+    ps2vustream::stop(); // after the game thread: nothing queues any more
     ps2_control::setActive(nullptr);
 
     if (m_debugUiInitialized && m_debugUiShutdownCallback)

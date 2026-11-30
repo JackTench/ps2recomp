@@ -1,3 +1,4 @@
+#include "runtime/vu/ps2_vu_stream.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_timing.h"
 #include "runtime/ps2_control.h"
@@ -1952,7 +1953,11 @@ void EeScheduler::processEvent(const EeEvent &event)
         ++m_vsyncTick;
         g_vsyncCount.store(m_vsyncTick, std::memory_order_relaxed);
         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
-        m_runtime.gs().vsync(); // a presentation point in the GS command stream
+        // A presentation point in the GS command stream, behind the VU1 stream's queued work.
+        if (ps2vustream::queueing())
+            ps2vustream::pushVsync();
+        else
+            m_runtime.gs().vsync();
         if ((m_vsyncTick & 1u) != 0u)
         {
             m_runtime.memory().gs().csr.fetch_or(0x2000ull, std::memory_order_acq_rel);
