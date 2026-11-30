@@ -45,6 +45,9 @@ namespace
     constexpr uint32_t kSlotTilePrims = 2u * kMaxTilePrims;
     constexpr uint32_t kSlotTiles = 2u * kMaxTiles;
     constexpr uint32_t kSlotStagingPages = 1024u;
+    // Per segment with versions: (first, count) per page, then (epochEnd, slot) per version.
+    constexpr uint32_t kVersionTableWords = 2u * 512u + 2u * 512u;
+    constexpr uint32_t kSlotVersionWords = 16u * kVersionTableWords;
     constexpr uint32_t kTableEntries = 45056u;
 
     // State.flags (gs_raster.comp)
@@ -130,7 +133,7 @@ GSVulkanBackend::Slot &GSVulkanBackend::openSlot()
     if (m_open)
         return *m_open;
     Slot &slot = acquireSlot();
-    slot.primsUsed = slot.statesUsed = slot.tilesUsed = slot.tilePrimsUsed = slot.clutsUsed = slot.stagingPagesUsed = 0;
+    slot.primsUsed = slot.statesUsed = slot.tilesUsed = slot.tilePrimsUsed = slot.clutsUsed = slot.stagingPagesUsed = slot.versionsUsed = 0;
     slot.segments = 0;
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -269,6 +272,8 @@ GSVulkanBackend::GSVulkanBackend()
     m_verify = v && *v && *v != '0';
     const char *f = std::getenv("PS2X_GS_FEEDBACK_CPU");
     m_gpuFeedback = !(f && *f && *f != '0');
+    const char *versions = std::getenv("PS2X_GS_VERSIONS");
+    m_gpuVersioning = !(versions && versions[0] == '0');
     m_binCounts.resize(kMaxTiles);
 }
 
@@ -288,7 +293,7 @@ GSVulkanBackend::~GSVulkanBackend()
             destroyBuffer(*b);
         for (Slot &slot : m_slots)
         {
-            for (Buffer *b : {&slot.prims, &slot.states, &slot.tiles, &slot.tilePrims, &slot.cluts, &slot.staging})
+            for (Buffer *b : {&slot.prims, &slot.states, &slot.tiles, &slot.tilePrims, &slot.cluts, &slot.staging, &slot.versions})
                 destroyBuffer(*b);
             if (slot.fence)
                 vkDestroyFence(m_vk.device, slot.fence, nullptr);
@@ -369,8 +374,8 @@ void GSVulkanBackend::destroyBuffer(Buffer &buffer)
 
 bool GSVulkanBackend::createPipeline(std::string &error)
 {
-    VkDescriptorSetLayoutBinding bindings[9]{};
-    for (uint32_t i = 0; i < 9u; ++i)
+    VkDescriptorSetLayoutBinding bindings[10]{};
+    for (uint32_t i = 0; i < 10u; ++i)
     {
         bindings[i].binding = i;
         bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -378,11 +383,11 @@ bool GSVulkanBackend::createPipeline(std::string &error)
         bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     }
     VkDescriptorSetLayoutCreateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    setInfo.bindingCount = 9;
+    setInfo.bindingCount = 10;
     setInfo.pBindings = bindings;
     vkCreateDescriptorSetLayout(m_vk.device, &setInfo, nullptr, &m_setLayout);
 
-    VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, 12};
+    VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
     VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     layoutInfo.setLayoutCount = 1;
     layoutInfo.pSetLayouts = &m_setLayout;
@@ -413,7 +418,7 @@ bool GSVulkanBackend::createPipeline(std::string &error)
         return false;
     }
 
-    VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 9 * kSlots};
+    VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 10 * kSlots};
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     poolInfo.maxSets = kSlots;
     poolInfo.poolSizeCount = 1;
@@ -427,10 +432,11 @@ bool GSVulkanBackend::createPipeline(std::string &error)
         setAlloc.pSetLayouts = &m_setLayout;
         vkAllocateDescriptorSets(m_vk.device, &setAlloc, &slot.set);
 
-        const Buffer *buffers[9] = {&m_vram, &m_tables, &slot.prims, &slot.states, &slot.tiles, &slot.tilePrims, &slot.cluts, &m_debug, &m_snapshot};
-        VkDescriptorBufferInfo infos[9];
-        VkWriteDescriptorSet writes[9];
-        for (uint32_t i = 0; i < 9u; ++i)
+        const Buffer *buffers[10] = {&m_vram, &m_tables, &slot.prims, &slot.states, &slot.tiles, &slot.tilePrims, &slot.cluts, &m_debug, &m_snapshot,
+                                     &slot.versions};
+        VkDescriptorBufferInfo infos[10];
+        VkWriteDescriptorSet writes[10];
+        for (uint32_t i = 0; i < 10u; ++i)
         {
             infos[i] = {buffers[i]->buffer, 0, VK_WHOLE_SIZE};
             writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -440,7 +446,7 @@ bool GSVulkanBackend::createPipeline(std::string &error)
             writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             writes[i].pBufferInfo = &infos[i];
         }
-        vkUpdateDescriptorSets(m_vk.device, 9, writes, 0, nullptr);
+        vkUpdateDescriptorSets(m_vk.device, 10, writes, 0, nullptr);
     }
     return true;
 }
@@ -480,7 +486,8 @@ bool GSVulkanBackend::Create(std::string &error)
     }
     const VkBufferUsageFlags storage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
     const VkBufferUsageFlags copy = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    if (!createBuffer(m_vram, kMemorySize, storage | copy, false, error) ||
+    // Local memory, then the version area (kVersionSlots pages).
+    if (!createBuffer(m_vram, kMemorySize + kVersionSlots * kPageSize, storage | copy, false, error) ||
         !createBuffer(m_snapshot, kMemorySize, storage | copy, false, error) ||
         !createBuffer(m_tables, kTableEntries * 2u, storage, true, error) ||
         !createBuffer(m_debug, 16u + 4096u * 16u, storage, true, error))
@@ -491,6 +498,7 @@ bool GSVulkanBackend::Create(std::string &error)
             !createBuffer(slot.tiles, kSlotTiles * 16u, storage, true, error) ||
             !createBuffer(slot.tilePrims, kSlotTilePrims * 4u, storage, true, error) ||
             !createBuffer(slot.cluts, kSlotCluts * 256u * 4u, storage, true, error) ||
+            !createBuffer(slot.versions, kSlotVersionWords * 4u, storage, true, error) ||
             // Uploads: each segment's dirty pages as they were when it was recorded.
             !createBuffer(slot.staging, kSlotStagingPages * kPageSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true, error, false))
             return false;
@@ -1242,6 +1250,7 @@ void GSVulkanBackend::queuePrimitive(const GpuPrim &primIn, const GpuState &stat
     prim.state = static_cast<uint32_t>(m_batchStates.size() - 1u);
 
     const uint32_t index = static_cast<uint32_t>(m_batchPrims.size());
+    prim.epoch = m_epoch;
     m_batchPrims.push_back(prim);
     for (uint32_t ty = static_cast<uint32_t>(prim.minY) / kTileSize; ty <= static_cast<uint32_t>(prim.maxY) / kTileSize; ++ty)
         for (uint32_t tx = static_cast<uint32_t>(prim.minX) / kTileSize; tx <= static_cast<uint32_t>(prim.maxX) / kTileSize; ++tx)
@@ -1284,12 +1293,15 @@ void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
                 state.flags |= F_SNAPSHOT;
                 ++m_snapshotPrims;
                 queuePrimitive(prim, state, batch);
+                m_primTexture.resize(m_batchPrims.size()); // reads the snapshot, never a version
                 m_batchSnapshot |= pages.texture;
                 m_batchWritten |= written;
             }
             else
             {
                 queuePrimitive(prim, state, batch);
+                m_primTexture.resize(m_batchPrims.size());
+                m_primTexture.back() = pages.texture;
                 m_batchWritten |= written;
                 m_batchRead |= pages.texture;
             }
@@ -1351,7 +1363,9 @@ void GSVulkanBackend::flushGpu(FlushReason reason)
     Slot *slot = &openSlot();
     if (slot->primsUsed + m_batchPrims.size() > kSlotPrims || slot->statesUsed + m_batchStates.size() > kSlotStates ||
         slot->clutsUsed + m_batchCluts.size() / 256u > kSlotCluts || slot->tilesUsed + activeTiles > kSlotTiles ||
-        slot->tilePrimsUsed + m_binPairs.size() > kSlotTilePrims || slot->stagingPagesUsed + stagingPages > kSlotStagingPages)
+        slot->tilePrimsUsed + m_binPairs.size() > kSlotTilePrims ||
+        slot->stagingPagesUsed + stagingPages + m_versions.size() > kSlotStagingPages ||
+        (!m_versions.empty() && slot->versionsUsed + kVersionTableWords > kSlotVersionWords))
     {
         submitOpen();
         slot = &openSlot();
@@ -1385,8 +1399,14 @@ void GSVulkanBackend::flushGpu(FlushReason reason)
     std::memcpy(static_cast<uint32_t *>(slot->tilePrims.mapped) + tilePrimBase, m_tilePrimScratch.data(),
                 m_tilePrimScratch.size() * sizeof(uint32_t));
 
-    for (GpuPrim &prim : m_batchPrims)
+    const bool versioned = !m_versions.empty();
+    for (size_t i = 0; i < m_batchPrims.size(); ++i)
+    {
+        GpuPrim &prim = m_batchPrims[i];
         prim.state += stateBase;
+        if (versioned && i < m_primTexture.size() && (m_primTexture[i] & m_versionedPages).any())
+            prim.epoch |= 0x80000000u;
+    }
     std::memcpy(static_cast<GpuPrim *>(slot->prims.mapped) + primBase, m_batchPrims.data(), m_batchPrims.size() * sizeof(GpuPrim));
     for (GpuState &state : m_batchStates)
         if (state.clut != 0xFFFFFFFFu)
@@ -1411,6 +1431,44 @@ void GSVulkanBackend::flushGpu(FlushReason reason)
         ++slot->stagingPagesUsed;
     }
 
+    // This segment's versions: their pages after the uploads, and the table the shader searches,
+    // (first, count) per page then (epochEnd, slot) per version, grouped by page in creation (so
+    // epoch) order.
+    uint32_t versionBase = 0u;
+    if (versioned)
+    {
+        auto *staging = static_cast<uint8_t *>(slot->staging.mapped);
+        for (size_t v = 0; v < m_versions.size(); ++v)
+        {
+            const VkDeviceSize src = static_cast<VkDeviceSize>(slot->stagingPagesUsed) * kPageSize;
+            std::memcpy(staging + src, m_versionData.data() + v * kPageSize, kPageSize);
+            uploads.push_back({src, kMemorySize + static_cast<VkDeviceSize>(v) * kPageSize, kPageSize});
+            ++slot->stagingPagesUsed;
+        }
+        m_versionScratch.assign(kVersionTableWords, 0u);
+        uint32_t *pageInfo = m_versionScratch.data();
+        uint32_t *entries = pageInfo + 2u * kPageCount;
+        for (const VersionEntry &e : m_versions)
+            ++pageInfo[e.page * 2u + 1u];
+        uint32_t next = 0u;
+        for (uint32_t page = 0; page < kPageCount; ++page)
+        {
+            pageInfo[page * 2u] = next;
+            next += pageInfo[page * 2u + 1u];
+            pageInfo[page * 2u + 1u] = 0u; // refilled below as the write cursor
+        }
+        for (size_t v = 0; v < m_versions.size(); ++v)
+        {
+            const VersionEntry &e = m_versions[v];
+            const uint32_t at = pageInfo[e.page * 2u] + pageInfo[e.page * 2u + 1u]++;
+            entries[at * 2u] = e.epochEnd;
+            entries[at * 2u + 1u] = static_cast<uint32_t>(v);
+        }
+        versionBase = slot->versionsUsed;
+        std::memcpy(static_cast<uint32_t *>(slot->versions.mapped) + versionBase, m_versionScratch.data(), kVersionTableWords * 4u);
+        slot->versionsUsed += kVersionTableWords;
+    }
+
     VkCommandBuffer cmd = slot->cmd;
     writeTimestamp(*slot);
     fullBarrier(cmd);
@@ -1426,7 +1484,7 @@ void GSVulkanBackend::flushGpu(FlushReason reason)
         m_snapshotPages += m_batchSnapshot.count();
     }
     writeTimestamp(*slot);
-    const int32_t push[3] = {m_debugX, m_debugY, static_cast<int32_t>(tileBase)};
+    const int32_t push[4] = {m_debugX, m_debugY, static_cast<int32_t>(tileBase), static_cast<int32_t>(versionBase)};
     vkCmdPushConstants(cmd, m_pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push);
     if (activeTiles != 0u)
         vkCmdDispatch(cmd, activeTiles, 1, 1);
@@ -1494,6 +1552,11 @@ void GSVulkanBackend::flushGpu(FlushReason reason)
     m_batchRead.reset();
     m_batchSnapshot.reset();
     m_haveLastClut = false;
+    m_epoch = 0u;
+    m_versions.clear();
+    m_versionData.clear();
+    m_versionedPages.reset();
+    m_primTexture.clear();
 
     if (m_ref)
         verifyBatch(written);
@@ -1530,6 +1593,29 @@ void GSVulkanBackend::cpuAccess(const PageSet &read, const PageSet &write, Acces
         flushGpu(FlushReason::CpuAccess);
     }
     download(touched);
+}
+
+void GSVulkanBackend::versionSampledPages(const PageSet &write)
+{
+    const PageSet sampled = write & m_batchRead;
+    if (sampled.none())
+        return;
+    // Uploads into pages the batch draws, or that a feedback primitive samples, still cut it.
+    if ((write & (m_batchWritten | m_batchSnapshot)).any() || m_versions.size() + sampled.count() > kVersionSlots)
+        return;
+    // The batch does not draw these pages, so what its primitives so far sample is the shadow as it
+    // is now, once it holds what the GPU last wrote there.
+    download(sampled);
+    for (size_t page = sampled._Find_first(); page < kPageCount; page = sampled._Find_next(page))
+    {
+        m_versions.push_back({static_cast<uint32_t>(page), m_epoch});
+        m_versionData.insert(m_versionData.end(), m_shadowBytes + page * kPageSize, m_shadowBytes + (page + 1u) * kPageSize);
+    }
+    m_versionedPages |= sampled;
+    m_batchRead &= ~sampled; // the primitives so far read the versions; the pages are free to change
+    ++m_epoch;
+    ++m_versionedUploads;
+    m_versionPages += sampled.count();
 }
 
 void GSVulkanBackend::markCpuWrite(const PageSet &write)
@@ -1571,6 +1657,13 @@ void GSVulkanBackend::verifyBatch(const PageSet &written)
     if (badPages == 0u)
         return;
     ++m_verifyMismatches;
+    for (uint32_t page = 0; page < kPageCount; ++page)
+        if (written.test(page) &&
+            std::memcmp(m_shadowBytes + page * kPageSize, m_refMemory.data() + page * kPageSize, kPageSize) != 0)
+        {
+            ++m_mismatchSites[(m_batchFpsm << 24) | page];
+            break;
+        }
     if (m_verifyMismatches <= 40u)
         std::cerr << "[gs-vk verify] batch " << m_verifyBatches << ": " << badWords << " words differ in " << badPages
                   << " pages, frame psm=0x" << std::hex << m_batchFpsm << std::dec << detail << std::endl;
@@ -1643,13 +1736,20 @@ void GSVulkanBackend::reportStats()
               << " batches=" << m_gpuBatches << " submits=" << m_submits << " downloads=" << m_downloads << " slotWaits=" << m_slotWaits << " flushes[target,texture,capacity,cpu,explicit,hazard]="
               << m_flushes[0] << "," << m_flushes[1] << "," << m_flushes[2] << "," << m_flushes[3] << "," << m_flushes[4] << "," << m_flushes[5]
               << " rescued[target,feedback]=" << m_rescued[0] << "," << m_rescued[1] << " snapshotPrims=" << m_snapshotPrims
-              << " snapshotPages=" << m_snapshotPages;
+              << " snapshotPages=" << m_snapshotPages << " versionedUploads=" << m_versionedUploads << " versionPages=" << m_versionPages;
     for (size_t i = 1; i < static_cast<size_t>(Fallback::Count); ++i)
         if (m_fallbacks[i] != 0u)
             std::cerr << " " << fallbackName(i) << "=" << m_fallbacks[i];
     if (m_ref)
         std::cerr << " verified=" << m_verifyBatches << " mismatched=" << m_verifyMismatches;
     std::cerr << std::endl;
+    if (m_ref && !m_mismatchSites.empty())
+    {
+        std::cerr << "[gs-vk verify] mismatch sites (psm:first page=batches):";
+        for (const auto &[key, count] : m_mismatchSites)
+            std::cerr << " 0x" << std::hex << (key >> 24) << ":0x" << (key & 0xFFFFFFu) << std::dec << "=" << count;
+        std::cerr << std::endl;
+    }
     {
         static const char *who[] = {"clut", "transfer-setup", "upload", "clear", "cpu-prim", "present", "other"};
         std::cerr << "[gs-vk] cpu cuts [reads-drawn,writes-drawn,writes-sampled]:";
@@ -1698,6 +1798,11 @@ void GSVulkanBackend::Initialize(uint8_t *vram, uint32_t vramSize)
     m_batchWritten.reset();
     m_batchRead.reset();
     m_batchSnapshot.reset();
+    m_epoch = 0u;
+    m_versions.clear();
+    m_versionData.clear();
+    m_versionedPages.reset();
+    m_primTexture.clear();
     m_cpu.Initialize(m_shadowBytes, kMemorySize);
     if (vram && vramSize >= kMemorySize)
         std::memcpy(m_shadowBytes, vram, kMemorySize);
@@ -1754,6 +1859,8 @@ void GSVulkanBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
 {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     const PageSet write = m_transfer.direction == 0u ? transferWritePages() : PageSet{};
+    if (m_gpuVersioning)
+        versionSampledPages(write);
     cpuAccess({}, write, Access::Upload);
     m_cpu.UploadImage(data, sizeBytes);
     markCpuWrite(write);

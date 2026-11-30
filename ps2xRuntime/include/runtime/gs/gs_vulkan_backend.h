@@ -17,6 +17,7 @@
 #include "runtime/vk/vk_context.h"
 
 #include <bitset>
+#include <map>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -86,7 +87,10 @@ private:
         uint32_t fog;
         float s0, s1, s2, t0, t1, t2, q0, q1, q2;
         uint32_t uv0, uv1, uv2;
+        // Texture version epoch (see m_versions); bit 31: some texture page it samples has versions.
+        uint32_t epoch;
     };
+    static_assert(sizeof(GpuPrim) == 184u, "GpuPrim must match gs_raster.comp's Prim (std430)");
 
     struct GpuState
     {
@@ -138,12 +142,12 @@ private:
     // when its buffers fill. Records are allocated linearly within the slot.
     struct Slot
     {
-        Buffer prims, states, tiles, tilePrims, cluts, staging;
+        Buffer prims, states, tiles, tilePrims, cluts, staging, versions;
         VkDescriptorSet set = VK_NULL_HANDLE;
         VkCommandBuffer cmd = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
         bool pending = false;
-        uint32_t primsUsed = 0, statesUsed = 0, tilesUsed = 0, tilePrimsUsed = 0, clutsUsed = 0, stagingPagesUsed = 0;
+        uint32_t primsUsed = 0, statesUsed = 0, tilesUsed = 0, tilePrimsUsed = 0, clutsUsed = 0, stagingPagesUsed = 0, versionsUsed = 0;
         uint32_t segments = 0;
         uint32_t queries = 0; // PS2X_GS_GPUTIME: timestamps written in this slot's query range
         std::vector<std::pair<uint32_t, uint32_t>> segmentSizes; // per timed segment: tiles, tile-primitive pairs
@@ -253,6 +257,29 @@ private:
     std::vector<uint32_t> m_batchCluts;
     PageSet m_batchWritten, m_batchRead;
     PageSet m_batchSnapshot; // pages copied to m_snapshot before the batch draws
+
+    // Texture page versions. A texture upload into pages the open batch has sampled used to cut the
+    // batch (94% of all cuts in LCS, which streams textures through a few recycled slots). Instead the
+    // pages as the batch's earlier primitives see them are kept: each version is a page of the shadow
+    // taken just before the upload, valid for primitives of epochs <= epochEnd (the epoch advances at
+    // each such upload). At flush the versions are copied into an area after the 4 MiB of local
+    // memory and the shader redirects a flagged primitive's texel reads of a versioned page to the
+    // first version whose epochEnd >= its epoch. PS2X_GS_VERSIONS=0 cuts instead.
+    static constexpr uint32_t kVersionSlots = 512u;
+    struct VersionEntry
+    {
+        uint32_t page, epochEnd;
+    };
+    bool m_gpuVersioning = true;
+    uint32_t m_epoch = 0;
+    std::vector<VersionEntry> m_versions;  // in creation order; m_versionData holds their pages
+    std::vector<uint8_t> m_versionData;
+    PageSet m_versionedPages;
+    std::vector<PageSet> m_primTexture;    // per queued primitive: the texture pages it samples
+    std::vector<uint32_t> m_versionScratch; // flushGpu's version table before it is copied out
+    uint64_t m_versionedUploads = 0, m_versionPages = 0;
+    // Keeps the batch going through an upload into sampled pages, when it can (see m_versions).
+    void versionSampledPages(const PageSet &write);
     bool m_batchHasTarget = false;
     uint32_t m_batchFbp = 0, m_batchFbw = 0, m_batchFpsm = 0, m_batchZbp = 0, m_batchZpsm = 0;
     uint32_t m_lastClut[256] = {};
@@ -274,6 +301,7 @@ private:
     std::vector<GpuState> m_verifyStates;
     void explainMismatch(uint32_t byteAddress);
     uint64_t m_verifyBatches = 0, m_verifyMismatches = 0;
+    std::map<uint32_t, uint64_t> m_mismatchSites; // (frame psm << 24) | first differing page -> batches
 
     // Coverage and cost counters (PS2X_GS_STATS-style report every 600 presents).
     uint64_t m_snapshotPrims = 0, m_snapshotPages = 0;

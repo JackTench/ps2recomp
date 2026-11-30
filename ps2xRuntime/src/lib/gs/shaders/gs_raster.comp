@@ -34,6 +34,7 @@ struct Prim
     uint fog; // fog0 | fog1 << 8 | fog2 << 16
     float s0, s1, s2, t0, t1, t2, q0, q1, q2;
     uint uv0, uv1, uv2; // u | v << 16
+    uint epoch; // texture version epoch; bit 31: a texture page it samples has versions
 };
 layout(std430, set = 0, binding = 2) readonly buffer Prims { Prim prims[]; };
 
@@ -61,7 +62,13 @@ layout(std430, set = 0, binding = 7) buffer Debug { uint dbgCount; uint dbgPad0,
 // Pages of local memory as they were when the segment began, for primitives that sample what they
 // draw (F_SNAPSHOT): the GS reads such texels before the primitive changes them.
 layout(std430, set = 0, binding = 8) readonly buffer Snapshot { uint snapshot[]; };
-layout(push_constant) uniform Push { int dbgX; int dbgY; uint tileBase; } pc;
+// Texture page versions of this segment (GSVulkanBackend::m_versions): (first, count) per page at
+// pc.versionBase, then (epochEnd, slot) per version; version pages live after local memory in vram.
+layout(std430, set = 0, binding = 9) readonly buffer Versions { uint versions[]; };
+const uint kVersionWords = (4u << 20) >> 2u;
+layout(push_constant) uniform Push { int dbgX; int dbgY; uint tileBase; uint versionBase; } pc;
+uint g_epoch = 0u;
+bool g_versioned = false;
 bool g_dbg = false;
 void dbgRecord(uvec4 r)
 {
@@ -141,10 +148,31 @@ uint byteAddress(Format f, uint bits)
     return (bits / 8u) & (kMemoryMask & ~(f.packedBytes - 1u));
 }
 
+// A texel word as the current primitive sees it: from the feedback snapshot, from the version of its
+// page that was current when the primitive was queued, or from local memory.
+uint texelWord(uint addr, bool fromSnapshot)
+{
+    if (fromSnapshot)
+        return snapshot[addr >> 2u];
+    if (g_versioned)
+    {
+        const uint page = addr >> 13u;
+        const uint first = versions[pc.versionBase + page * 2u];
+        const uint count = versions[pc.versionBase + page * 2u + 1u];
+        for (uint i = 0u; i < count; ++i)
+        {
+            const uint entry = pc.versionBase + 1024u + (first + i) * 2u;
+            if (versions[entry] >= g_epoch)
+                return vram[kVersionWords + versions[entry + 1u] * 2048u + ((addr & 8191u) >> 2u)];
+        }
+    }
+    return vram[addr >> 2u];
+}
+
 uint readPacked(Format f, uint bits, bool fromSnapshot)
 {
     const uint addr = byteAddress(f, bits);
-    const uint word = fromSnapshot ? snapshot[addr >> 2u] : vram[addr >> 2u];
+    const uint word = texelWord(addr, fromSnapshot);
     switch (f.packedBytes)
     {
     case 4u: return word;
@@ -635,6 +663,8 @@ void main()
         if (x < p.minX || x > p.maxX || y < p.minY || y > p.maxY)
             continue;
         const State st = states[p.state];
+        g_epoch = p.epoch & 0x7FFFFFFFu;
+        g_versioned = (p.epoch & 0x80000000u) != 0u;
         if (p.kind == 0u)
             drawTriangle(p, st, x, y);
         else
