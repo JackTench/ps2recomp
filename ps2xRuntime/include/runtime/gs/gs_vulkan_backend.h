@@ -17,6 +17,7 @@
 #include "runtime/vk/vk_context.h"
 
 #include <bitset>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -144,6 +145,8 @@ private:
         bool pending = false;
         uint32_t primsUsed = 0, statesUsed = 0, tilesUsed = 0, tilePrimsUsed = 0, clutsUsed = 0, stagingPagesUsed = 0;
         uint32_t segments = 0;
+        uint32_t queries = 0; // PS2X_GS_GPUTIME: timestamps written in this slot's query range
+        std::vector<std::pair<uint32_t, uint32_t>> segmentSizes; // per timed segment: tiles, tile-primitive pairs
     };
     static constexpr uint32_t kSlots = 4;
 
@@ -183,7 +186,19 @@ private:
     void flushGpu(FlushReason reason = FlushReason::Explicit);
     // Before CPU-side work that reads `read` and writes `write`: runs the GPU batch if its order
     // matters and makes the shadow current for those pages. markCpuWrite after the work.
-    void cpuAccess(const PageSet &read, const PageSet &write);
+    // Who asked (for the cut statistics).
+    enum class Access : uint8_t
+    {
+        Clut,
+        TransferSetup,
+        Upload,
+        Clear,
+        CpuPrimitive,
+        Present,
+        Other,
+        Count
+    };
+    void cpuAccess(const PageSet &read, const PageSet &write, Access who = Access::Other);
     void markCpuWrite(const PageSet &write);
     void download(const PageSet &pages);
     void recordPageCopies(VkCommandBuffer cmd, VkBuffer source, VkBuffer destination, const PageSet &pages);
@@ -266,6 +281,28 @@ private:
     uint64_t m_fallbacks[static_cast<size_t>(Fallback::Count)] = {};
     uint64_t m_flushes[static_cast<size_t>(FlushReason::Count)] = {};
     uint64_t m_slotWaits = 0;
+    // Batch cuts by CPU-side access: [who][reads what the batch draws, writes what it draws, writes what it samples].
+    uint64_t m_cuts[static_cast<size_t>(Access::Count)][3] = {};
+
+    // PS2X_GS_GPUTIME=1: GPU time per segment from timestamps (3 per segment: start, after the
+    // barrier/uploads/snapshot copies, after the dispatch), read back when a slot's fence is waited.
+    static constexpr uint32_t kSlotQueries = 3u * 96u;
+    bool m_gpuTiming = false;
+    VkQueryPool m_queryPool = VK_NULL_HANDLE;
+    double m_timestampNs = 1.0;
+    uint64_t m_timestampMask = ~0ull;
+    uint64_t m_lastSlotEnd = 0;
+    struct GpuTime
+    {
+        double prepNs = 0, dispatchNs = 0, busyNs = 0, idleNs = 0;
+        uint64_t segments = 0, submits = 0, untimed = 0;
+        // by tiles in the segment: 1, 2-4, 5-16, 17-64, 65-256, 257+
+        double bucketNs[6] = {};
+        uint64_t bucketSegments[6] = {}, bucketPairs[6] = {};
+    } m_gpuTime;
+    std::chrono::steady_clock::time_point m_gpuTimeSince{};
+    void writeTimestamp(Slot &slot);
+    void collectTimestamps(Slot &slot);
     uint64_t m_rescued[2] = {}; // page overlap that the block test cleared: target, feedback
     BlockSet m_scratchBlocks;
 };

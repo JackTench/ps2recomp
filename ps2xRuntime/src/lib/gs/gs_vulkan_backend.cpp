@@ -137,6 +137,12 @@ GSVulkanBackend::Slot &GSVulkanBackend::openSlot()
     vkBeginCommandBuffer(slot.cmd, &begin);
     vkCmdBindPipeline(slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_pipeline);
     vkCmdBindDescriptorSets(slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_pipelineLayout, 0, 1, &slot.set, 0, nullptr);
+    if (m_gpuTiming)
+    {
+        vkCmdResetQueryPool(slot.cmd, m_queryPool, static_cast<uint32_t>(&slot - m_slots) * kSlotQueries, kSlotQueries);
+        slot.queries = 0;
+        slot.segmentSizes.clear();
+    }
     m_open = &slot;
     return slot;
 }
@@ -171,6 +177,62 @@ void GSVulkanBackend::waitSlot(Slot &slot)
     vkWaitForFences(m_vk.device, 1, &slot.fence, VK_TRUE, UINT64_MAX);
     vkResetFences(m_vk.device, 1, &slot.fence);
     slot.pending = false;
+    if (m_gpuTiming)
+        collectTimestamps(slot);
+}
+
+void GSVulkanBackend::writeTimestamp(Slot &slot)
+{
+    if (!m_gpuTiming)
+        return;
+    if (slot.queries + 1u > kSlotQueries)
+    {
+        slot.queries = kSlotQueries + 1u; // overflowed: this slot's segments go untimed
+        return;
+    }
+    vkCmdWriteTimestamp(slot.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_queryPool,
+                        static_cast<uint32_t>(&slot - m_slots) * kSlotQueries + slot.queries);
+    ++slot.queries;
+}
+
+void GSVulkanBackend::collectTimestamps(Slot &slot)
+{
+    if (slot.queries == 0u)
+        return;
+    if (slot.queries > kSlotQueries)
+    {
+        ++m_gpuTime.untimed;
+        slot.queries = 0;
+        return;
+    }
+    uint64_t t[kSlotQueries];
+    const uint32_t n = slot.queries - slot.queries % 3u;
+    slot.queries = 0;
+    if (n == 0u ||
+        vkGetQueryPoolResults(m_vk.device, m_queryPool, static_cast<uint32_t>(&slot - m_slots) * kSlotQueries, n, sizeof(uint64_t) * n, t,
+                              sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+        return;
+    auto ns = [&](uint64_t a, uint64_t b) { return static_cast<double>((b - a) & m_timestampMask) * m_timestampNs; };
+    for (uint32_t i = 0; i < n; i += 3u)
+    {
+        m_gpuTime.prepNs += ns(t[i], t[i + 1]);
+        const double dispatch = ns(t[i + 1], t[i + 2]);
+        m_gpuTime.dispatchNs += dispatch;
+        ++m_gpuTime.segments;
+        if (i / 3u < slot.segmentSizes.size())
+        {
+            const auto [tiles, pairs] = slot.segmentSizes[i / 3u];
+            const int b = tiles <= 1u ? 0 : tiles <= 4u ? 1 : tiles <= 16u ? 2 : tiles <= 64u ? 3 : tiles <= 256u ? 4 : 5;
+            m_gpuTime.bucketNs[b] += dispatch;
+            ++m_gpuTime.bucketSegments[b];
+            m_gpuTime.bucketPairs[b] += pairs;
+        }
+    }
+    m_gpuTime.busyNs += ns(t[0], t[n - 1]);
+    if (m_lastSlotEnd != 0u && ((t[0] - m_lastSlotEnd) & m_timestampMask) < (m_timestampMask >> 1))
+        m_gpuTime.idleNs += ns(m_lastSlotEnd, t[0]);
+    m_lastSlotEnd = t[n - 1];
+    ++m_gpuTime.submits;
 }
 
 void GSVulkanBackend::waitAll()
@@ -216,6 +278,7 @@ GSVulkanBackend::~GSVulkanBackend()
     {
         vkDeviceWaitIdle(m_vk.device);
         if (m_fence) vkDestroyFence(m_vk.device, m_fence, nullptr);
+        if (m_queryPool) vkDestroyQueryPool(m_vk.device, m_queryPool, nullptr);
         if (m_commandPool) vkDestroyCommandPool(m_vk.device, m_commandPool, nullptr);
         if (m_descriptorPool) vkDestroyDescriptorPool(m_vk.device, m_descriptorPool, nullptr);
         if (m_pipeline) vkDestroyPipeline(m_vk.device, m_pipeline, nullptr);
@@ -501,6 +564,29 @@ bool GSVulkanBackend::Create(std::string &error)
         m_refMemory.assign(kMemorySize, 0u);
         m_ref->Initialize(m_refMemory.data(), kMemorySize);
         std::cerr << "[gs-vk] PS2X_GS_VERIFY: comparing every GPU batch with the CPU renderer" << std::endl;
+    }
+    if (const char *t = std::getenv("PS2X_GS_GPUTIME"); t && *t && *t != '0')
+    {
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(m_vk.physicalDevice, &props);
+        uint32_t families = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(m_vk.physicalDevice, &families, nullptr);
+        std::vector<VkQueueFamilyProperties> familyProps(families);
+        vkGetPhysicalDeviceQueueFamilyProperties(m_vk.physicalDevice, &families, familyProps.data());
+        const uint32_t validBits = m_vk.queueFamily < families ? familyProps[m_vk.queueFamily].timestampValidBits : 0u;
+        VkQueryPoolCreateInfo queryInfo{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        queryInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        queryInfo.queryCount = kSlots * kSlotQueries;
+        if (validBits != 0u && vkCreateQueryPool(m_vk.device, &queryInfo, nullptr, &m_queryPool) == VK_SUCCESS)
+        {
+            m_gpuTiming = true;
+            m_timestampNs = props.limits.timestampPeriod;
+            m_timestampMask = validBits >= 64u ? ~0ull : ((1ull << validBits) - 1ull);
+            m_gpuTimeSince = std::chrono::steady_clock::now();
+            std::cerr << "[gs-vk] PS2X_GS_GPUTIME: timestamps every segment (period " << m_timestampNs << " ns)" << std::endl;
+        }
+        else
+            std::cerr << "[gs-vk] PS2X_GS_GPUTIME: this queue has no timestamps" << std::endl;
     }
     if (const char *t = std::getenv("PS2X_GS_SELFTEST"); t && *t && *t != '0')
     {
@@ -1178,7 +1264,7 @@ void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
         {
             ++m_cpuPrims;
             ++m_fallbacks[static_cast<size_t>(fallback)];
-            cpuAccess(pages.texture | written, written);
+            cpuAccess(pages.texture | written, written, Access::CpuPrimitive);
             m_cpu.Submit(batch);
             markCpuWrite(written);
         }
@@ -1326,6 +1412,7 @@ void GSVulkanBackend::flushGpu(FlushReason reason)
     }
 
     VkCommandBuffer cmd = slot->cmd;
+    writeTimestamp(*slot);
     fullBarrier(cmd);
     if (!uploads.empty())
     {
@@ -1338,10 +1425,14 @@ void GSVulkanBackend::flushGpu(FlushReason reason)
         fullBarrier(cmd);
         m_snapshotPages += m_batchSnapshot.count();
     }
+    writeTimestamp(*slot);
     const int32_t push[3] = {m_debugX, m_debugY, static_cast<int32_t>(tileBase)};
     vkCmdPushConstants(cmd, m_pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push);
     if (activeTiles != 0u)
         vkCmdDispatch(cmd, activeTiles, 1, 1);
+    writeTimestamp(*slot);
+    if (m_gpuTiming)
+        slot->segmentSizes.emplace_back(activeTiles, static_cast<uint32_t>(m_binPairs.size()));
 
     slot->primsUsed += static_cast<uint32_t>(m_batchPrims.size());
     slot->statesUsed += static_cast<uint32_t>(m_batchStates.size());
@@ -1423,11 +1514,21 @@ void GSVulkanBackend::download(const PageSet &pages)
     ++m_downloads;
 }
 
-void GSVulkanBackend::cpuAccess(const PageSet &read, const PageSet &write)
+void GSVulkanBackend::cpuAccess(const PageSet &read, const PageSet &write, Access who)
 {
     const PageSet touched = read | write;
-    if ((touched & m_batchWritten).any() || (write & m_batchRead).any())
+    // Snapshot pages count as sampled: a segment's uploads land before its snapshot copies.
+    if ((touched & m_batchWritten).any() || (write & (m_batchRead | m_batchSnapshot)).any())
+    {
+        auto &cuts = m_cuts[static_cast<size_t>(who)];
+        if ((read & m_batchWritten).any())
+            ++cuts[0];
+        else if ((write & m_batchWritten).any())
+            ++cuts[1];
+        else
+            ++cuts[2];
         flushGpu(FlushReason::CpuAccess);
+    }
     download(touched);
 }
 
@@ -1549,6 +1650,37 @@ void GSVulkanBackend::reportStats()
     if (m_ref)
         std::cerr << " verified=" << m_verifyBatches << " mismatched=" << m_verifyMismatches;
     std::cerr << std::endl;
+    {
+        static const char *who[] = {"clut", "transfer-setup", "upload", "clear", "cpu-prim", "present", "other"};
+        std::cerr << "[gs-vk] cpu cuts [reads-drawn,writes-drawn,writes-sampled]:";
+        for (size_t i = 0; i < static_cast<size_t>(Access::Count); ++i)
+            if (m_cuts[i][0] + m_cuts[i][1] + m_cuts[i][2] != 0u)
+                std::cerr << " " << who[i] << "=" << m_cuts[i][0] << "," << m_cuts[i][1] << "," << m_cuts[i][2];
+        std::cerr << std::endl;
+    }
+    if (m_gpuTiming)
+    {
+        const auto now = std::chrono::steady_clock::now();
+        const double wallMs = std::chrono::duration<double, std::milli>(now - m_gpuTimeSince).count();
+        const GpuTime &g = m_gpuTime;
+        const double segs = static_cast<double>(std::max<uint64_t>(g.segments, 1u));
+        std::fprintf(stderr,
+                     "[gs-vk gputime] wall=%.0fms busy=%.0fms (%.0f%%) idle-between-submits=%.0fms | segments=%llu prep=%.0fms dispatch=%.0fms"
+                     " | per segment: prep=%.1fus dispatch=%.1fus | submits=%llu untimed=%llu\n",
+                     wallMs, g.busyNs / 1e6, wallMs > 0 ? 100.0 * g.busyNs / 1e6 / wallMs : 0.0, g.idleNs / 1e6,
+                     static_cast<unsigned long long>(g.segments), g.prepNs / 1e6, g.dispatchNs / 1e6, g.prepNs / 1e3 / segs,
+                     g.dispatchNs / 1e3 / segs, static_cast<unsigned long long>(g.submits), static_cast<unsigned long long>(g.untimed));
+        static const char *names[6] = {"1", "2-4", "5-16", "17-64", "65-256", "257+"};
+        for (int b = 0; b < 6; ++b)
+            if (g.bucketSegments[b] != 0u)
+                std::fprintf(stderr, "[gs-vk gputime]   tiles %-6s segments=%-8llu dispatch=%6.0fms (%4.1f%%) avg=%6.1fus pairs/segment=%.0f ns/pair=%.0f\n",
+                             names[b], static_cast<unsigned long long>(g.bucketSegments[b]), g.bucketNs[b] / 1e6,
+                             100.0 * g.bucketNs[b] / std::max(g.dispatchNs, 1.0), g.bucketNs[b] / 1e3 / g.bucketSegments[b],
+                             static_cast<double>(g.bucketPairs[b]) / g.bucketSegments[b],
+                             g.bucketPairs[b] ? g.bucketNs[b] / g.bucketPairs[b] : 0.0);
+        m_gpuTime = {};
+        m_gpuTimeSince = now;
+    }
 }
 
 // --- everything else runs on the CPU backend --------------------------------------------------------
@@ -1597,7 +1729,7 @@ void GSVulkanBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclu
     else
         read = pagesForRect(tex0.cpsm, tex0.cbp, std::max<uint32_t>(texclut.cbw, 1u), texclut.cou * 16, texclut.cov,
                             texclut.cou * 16 + 255, texclut.cov);
-    cpuAccess(read, {});
+    cpuAccess(read, {}, Access::Clut);
     m_cpu.LoadClut(tex0, texclut);
     if (m_ref)
         m_ref->LoadClut(tex0, texclut);
@@ -1608,9 +1740,9 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     m_transfer = command;
     if (command.direction == 1u)
-        cpuAccess(transferReadPages(), {});
+        cpuAccess(transferReadPages(), {}, Access::TransferSetup);
     else if (command.direction == 2u)
-        cpuAccess(transferReadPages(), transferWritePages());
+        cpuAccess(transferReadPages(), transferWritePages(), Access::TransferSetup);
     m_cpu.BeginTransfer(command);
     if (command.direction == 2u)
         markCpuWrite(transferWritePages());
@@ -1622,7 +1754,7 @@ void GSVulkanBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
 {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     const PageSet write = m_transfer.direction == 0u ? transferWritePages() : PageSet{};
-    cpuAccess({}, write);
+    cpuAccess({}, write, Access::Upload);
     m_cpu.UploadImage(data, sizeBytes);
     markCpuWrite(write);
     if (m_ref)
@@ -1659,7 +1791,7 @@ void GSVulkanBackend::Sync(GSSyncReason reason)
 PresentationFrame GSVulkanBackend::Present(const GSPresentationRequest &request)
 {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
-    cpuAccess(allPages(), {});
+    cpuAccess(allPages(), {}, Access::Present);
     if (++m_presents % 600u == 0u)
         reportStats();
     return m_cpu.Present(request);
@@ -1671,7 +1803,7 @@ bool GSVulkanBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
     const PageSet write = pagesForRect(context.frame.psm, GSInternal::framePageBaseToBlock(context.frame.fbp),
                                        std::max<uint32_t>(context.frame.fbw, 1u), context.scissor.x0, context.scissor.y0,
                                        std::max(context.scissor.x0, context.scissor.x1), std::max(context.scissor.y0, context.scissor.y1));
-    cpuAccess({}, write);
+    cpuAccess({}, write, Access::Clear);
     const bool cleared = m_cpu.ClearFramebuffer(context, rgba);
     markCpuWrite(write);
     if (m_ref)
