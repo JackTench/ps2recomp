@@ -1273,39 +1273,39 @@ void GSVulkanBackend::flushGpu(FlushReason reason)
     const uint32_t primBase = slot->primsUsed, stateBase = slot->statesUsed, clutBase = slot->clutsUsed;
     const uint32_t tileBase = slot->tilesUsed, tilePrimBase = slot->tilePrimsUsed;
 
-    auto *tiles = static_cast<uint32_t *>(slot->tiles.mapped) + tileBase * 4u;
-    auto *tilePrims = static_cast<uint32_t *>(slot->tilePrims.mapped);
-    uint32_t tilesWritten = 0, first = tilePrimBase;
-    for (const uint32_t tile : m_binTiles)
+    // Records are assembled in host memory and copied out in one sequential pass per buffer: the
+    // slot buffers are usually device-local mappable memory (resizable BAR), where any read and any
+    // scattered write crosses the bus uncached.
+    m_tileScratch.resize(static_cast<size_t>(activeTiles) * 4u);
+    m_tilePrimScratch.resize(m_binPairs.size());
+    uint32_t first = 0;
+    for (uint32_t i = 0; i < activeTiles; ++i)
     {
+        const uint32_t tile = m_binTiles[i];
         const uint32_t count = m_binCounts[tile];
-        uint32_t *t = tiles + tilesWritten * 4u;
+        uint32_t *t = m_tileScratch.data() + i * 4u;
         t[0] = (tile % kTileGrid) * kTileSize | (((tile / kTileGrid) * kTileSize) << 16u);
-        t[1] = first;
+        t[1] = tilePrimBase + first;
         t[2] = count;
         t[3] = 0u;
         m_binCounts[tile] = first; // becomes the write cursor
         first += count;
-        ++tilesWritten;
     }
     for (const auto &pair : m_binPairs)
-        tilePrims[m_binCounts[pair.first]++] = primBase + pair.second;
+        m_tilePrimScratch[m_binCounts[pair.first]++] = primBase + pair.second;
     for (const uint32_t tile : m_binTiles)
         m_binCounts[tile] = 0u;
+    std::memcpy(static_cast<uint32_t *>(slot->tiles.mapped) + tileBase * 4u, m_tileScratch.data(), m_tileScratch.size() * sizeof(uint32_t));
+    std::memcpy(static_cast<uint32_t *>(slot->tilePrims.mapped) + tilePrimBase, m_tilePrimScratch.data(),
+                m_tilePrimScratch.size() * sizeof(uint32_t));
 
-    auto *prims = static_cast<GpuPrim *>(slot->prims.mapped) + primBase;
-    for (size_t i = 0; i < m_batchPrims.size(); ++i)
-    {
-        prims[i] = m_batchPrims[i];
-        prims[i].state += stateBase;
-    }
-    auto *states = static_cast<GpuState *>(slot->states.mapped) + stateBase;
-    for (size_t i = 0; i < m_batchStates.size(); ++i)
-    {
-        states[i] = m_batchStates[i];
-        if (states[i].clut != 0xFFFFFFFFu)
-            states[i].clut += clutBase;
-    }
+    for (GpuPrim &prim : m_batchPrims)
+        prim.state += stateBase;
+    std::memcpy(static_cast<GpuPrim *>(slot->prims.mapped) + primBase, m_batchPrims.data(), m_batchPrims.size() * sizeof(GpuPrim));
+    for (GpuState &state : m_batchStates)
+        if (state.clut != 0xFFFFFFFFu)
+            state.clut += clutBase;
+    std::memcpy(static_cast<GpuState *>(slot->states.mapped) + stateBase, m_batchStates.data(), m_batchStates.size() * sizeof(GpuState));
     if (!m_batchCluts.empty())
         std::memcpy(static_cast<uint32_t *>(slot->cluts.mapped) + clutBase * 256u, m_batchCluts.data(), m_batchCluts.size() * sizeof(uint32_t));
 
@@ -1390,6 +1390,8 @@ void GSVulkanBackend::flushGpu(FlushReason reason)
     if (m_ref)
     {
         m_verifyPrims = m_batchPrims;
+        for (GpuPrim &prim : m_verifyPrims)
+            prim.state -= stateBase; // indices into m_verifyStates
         m_verifyStates = m_batchStates;
     }
 

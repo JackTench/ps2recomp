@@ -247,6 +247,7 @@ private:
     std::vector<uint32_t> m_binCounts;
     std::vector<uint32_t> m_binTiles; // tiles with primitives in the batch
     std::vector<std::pair<uint32_t, uint32_t>> m_binPairs;
+    std::vector<uint32_t> m_tileScratch, m_tilePrimScratch; // flushGpu's records before they are copied out
 
     GSTransferCommand m_transfer{};
 
