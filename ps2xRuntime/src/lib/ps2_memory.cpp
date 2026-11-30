@@ -411,6 +411,8 @@ bool PS2Memory::initialize(size_t ramSize)
 void PS2Memory::resetEeTimers() noexcept
 {
     m_eeTimers = {};
+    m_eeTimerPending = 0u;
+    m_eeTimerHorizon = ~0ull;
 }
 
 uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
@@ -446,6 +448,18 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
             *s_gifStat &= ~kGifFqcMask;
     }
 
+    m_eeTimerPending += eeCycles;
+    if (m_eeTimerPending < m_eeTimerHorizon)
+        return 0u;
+    return syncEeTimers();
+}
+
+uint32_t PS2Memory::syncEeTimers() noexcept
+{
+    const uint64_t eeCycles = m_eeTimerPending;
+    if (eeCycles == 0u)
+        return 0u;
+    m_eeTimerPending = 0u;
     uint32_t interruptMask = 0u;
     for (size_t index = 0; index < m_eeTimers.size(); ++index)
     {
@@ -506,11 +520,17 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
             interruptMask |= 1u << index;
         }
     }
+    m_eeTimerHorizon = cyclesUntilNextEeTimerInterrupt();
     return interruptMask;
 }
 
 uint64_t PS2Memory::cyclesUntilNextEeTimerInterrupt() const noexcept
 {
+    if (m_eeTimerPending != 0u)
+    {
+        // Cycles accrued since the last catch-up are below the horizon (else they had caught up).
+        return m_eeTimerHorizon == ~0ull ? m_eeTimerHorizon : std::max<uint64_t>(1u, m_eeTimerHorizon - m_eeTimerPending);
+    }
     uint64_t nearest = std::numeric_limits<uint64_t>::max();
     for (const EeTimer &timer : m_eeTimers)
     {
@@ -1216,6 +1236,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
     {
+        syncEeTimers(); // below the horizon: no event, so no interrupt is lost
         EeTimer &timer = m_eeTimers[timerIndex];
         switch (timerOffset)
         {
@@ -1243,6 +1264,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
         default:
             return false;
         }
+        m_eeTimerHorizon = cyclesUntilNextEeTimerInterrupt();
         return true;
     }
 
@@ -2734,6 +2756,8 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
     {
+        if (timerOffset == kEeTimerCountOffset || timerOffset == kEeTimerModeOffset)
+            syncEeTimers(); // the count and flags as of now
         const EeTimer &timer = m_eeTimers[timerIndex];
         switch (timerOffset)
         {

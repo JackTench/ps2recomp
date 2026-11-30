@@ -1803,6 +1803,15 @@ void EeScheduler::applyPendingPreemption()
 void EeScheduler::processPendingEvents()
 {
     assertExecutor();
+    // Runs twice per dispatch: almost always there is nothing to do. Posted events and due timer
+    // interrupts set m_checkpointPending; deadlines are due once m_eeCycle reaches the nearest.
+    const uint64_t nextDeadline = m_nextDeadlineCycle.load(std::memory_order_acquire);
+    if (!m_checkpointPending.load(std::memory_order_acquire) && m_pendingEeTimerInterrupts == 0u &&
+        (nextDeadline == 0u || m_eeCycle < nextDeadline))
+    {
+        applyPendingPreemption();
+        return;
+    }
     processDueDeadlines();
     const uint32_t timerInterrupts = m_pendingEeTimerInterrupts;
     m_pendingEeTimerInterrupts = 0u;
@@ -1813,10 +1822,19 @@ void EeScheduler::processPendingEvents()
             dispatchIrq(false, 9u + timer);
         }
     }
-    std::deque<EeEvent> pending;
+    // The batch goes to a kept vector (a new std::deque allocates); a nested call uses its own.
+    std::vector<EeEvent> nested;
+    struct Depth
+    {
+        uint32_t &depth;
+        ~Depth() { --depth; }
+    } depth{++m_eventDepth};
+    std::vector<EeEvent> &pending = m_eventDepth == 1u ? m_eventScratch : nested;
+    pending.clear();
     {
         std::lock_guard lock(m_eventMutex);
-        pending.swap(m_events);
+        pending.assign(m_events.begin(), m_events.end());
+        m_events.clear();
     }
     for (const EeEvent &event : pending)
     {

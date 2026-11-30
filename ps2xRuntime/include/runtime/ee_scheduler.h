@@ -445,6 +445,8 @@ private:
     mutable std::mutex m_eventMutex;
     std::condition_variable m_eventCv;
     std::deque<EeEvent> m_events;
+    std::vector<EeEvent> m_eventScratch; // processPendingEvents' batch, kept to avoid allocating
+    uint32_t m_eventDepth = 0;
     std::vector<ScheduledEvent> m_deadlines;
     std::deque<GuestInvocation> m_pendingInvocations;
     uint64_t m_eventSequence = 0;

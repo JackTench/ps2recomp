@@ -464,6 +464,13 @@ public:
     };
 
     std::array<EeTimer, 4> m_eeTimers{};
+    // The timers advance lazily: advanceEeTimers only adds to m_eeTimerPending until it reaches
+    // m_eeTimerHorizon, the cycles until the next interrupt-raising event; register accesses catch
+    // up first. Advancing in one step what used to be many small ones gives the same counts,
+    // remainders and flags (flags only change at those events).
+    uint64_t m_eeTimerPending = 0;
+    uint64_t m_eeTimerHorizon = ~0ull;
+    uint32_t syncEeTimers() noexcept;
     bool tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr);
     bool tryStartIpuDma(uint32_t channelBase, uint32_t chcr);
     void serviceIpuDma();
