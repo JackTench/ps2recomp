@@ -117,7 +117,45 @@ private:
         Count
     };
 
-    bool createBuffer(Buffer &buffer, VkDeviceSize size, VkBufferUsageFlags usage, bool hostVisible, std::string &error);
+    // A batch on its way to the GPU: its records, the pages it uploads, and the fence that says when
+    // all of them may be reused. Submissions are not waited for; a slot is only waited on when the
+    // ring comes round to it again, or when the CPU needs memory the GPU writes (a download).
+    //
+    // A slot's command buffer records a stream of segments (page uploads, barrier, dispatch), one per
+    // batch cut, and is submitted only when the CPU must wait (a download), at an explicit flush, or
+    // when its buffers fill. Records are allocated linearly within the slot.
+    struct Slot
+    {
+        Buffer prims, states, tiles, tilePrims, cluts, staging;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+        bool pending = false;
+        uint32_t primsUsed = 0, statesUsed = 0, tilesUsed = 0, tilePrimsUsed = 0, clutsUsed = 0, stagingPagesUsed = 0;
+        uint32_t segments = 0;
+    };
+    static constexpr uint32_t kSlots = 4;
+
+    enum class FlushReason : uint8_t
+    {
+        Target,     // the next primitive draws to other frame/depth buffers
+        Texture,    // it samples what the batch draws
+        Capacity,
+        CpuAccess,  // CPU-side work touches pages the batch draws or samples
+        Explicit,   // Flush/Sync/Reset/Present/verification
+        Count
+    };
+
+    Slot &acquireSlot();
+    // The slot being recorded (opened on demand), and submitting it.
+    Slot &openSlot();
+    void submitOpen();
+    void submitSlot(Slot &slot);
+    void waitSlot(Slot &slot);
+    void waitAll();
+
+    bool createBuffer(Buffer &buffer, VkDeviceSize size, VkBufferUsageFlags usage, bool hostVisible, std::string &error,
+                      bool preferDeviceLocal = true);
     void destroyBuffer(Buffer &buffer);
     bool createPipeline(std::string &error);
     void uploadTables();
@@ -130,13 +168,13 @@ private:
     void queuePrimitive(const GpuPrim &prim, const GpuState &state, const GSPrimitiveBatch &batch);
 
     // Runs the queued batch on the GPU and waits for it.
-    void flushGpu();
+    void flushGpu(FlushReason reason = FlushReason::Explicit);
     // Before CPU-side work that reads `read` and writes `write`: runs the GPU batch if its order
     // matters and makes the shadow current for those pages. markCpuWrite after the work.
     void cpuAccess(const PageSet &read, const PageSet &write);
     void markCpuWrite(const PageSet &write);
     void download(const PageSet &pages);
-    void recordPageCopies(VkCommandBuffer cmd, const PageSet &pages, bool upload);
+    void recordPageCopies(VkCommandBuffer cmd, VkBuffer source, VkBuffer destination, const PageSet &pages);
     void submitAndWait(VkCommandBuffer cmd);
 
     void verifyBatch(const PageSet &written);
@@ -151,13 +189,16 @@ private:
     mutable std::recursive_mutex m_mutex;
     ps2vk::Context m_vk;
     bool m_created = false;
-    Buffer m_vram, m_shadow, m_tables, m_prims, m_states, m_tiles, m_tilePrims, m_cluts, m_debug;
+    Buffer m_vram, m_shadow, m_tables, m_debug;
+    Slot m_slots[kSlots];
+    uint32_t m_nextSlot = 0;
+    Slot *m_open = nullptr;
+    uint64_t m_submits = 0;
     int m_debugX = -1, m_debugY = -1;
     VkDescriptorSetLayout m_setLayout = VK_NULL_HANDLE;
     VkPipelineLayout m_pipelineLayout = VK_NULL_HANDLE;
     VkPipeline m_pipeline = VK_NULL_HANDLE;
     VkDescriptorPool m_descriptorPool = VK_NULL_HANDLE;
-    VkDescriptorSet m_set = VK_NULL_HANDLE;
     VkCommandPool m_commandPool = VK_NULL_HANDLE;
     VkCommandBuffer m_cmd = VK_NULL_HANDLE;
     VkFence m_fence = VK_NULL_HANDLE;
@@ -177,8 +218,11 @@ private:
     bool m_batchHasTarget = false;
     uint32_t m_batchFbp = 0, m_batchFbw = 0, m_batchFpsm = 0, m_batchZbp = 0, m_batchZpsm = 0;
     uint32_t m_lastClut[256] = {};
-    bool m_haveLastClut = false;
+    bool m_haveLastClut = false; // m_lastClut is the batch's newest CLUT entry
+    // What m_lastClut was expanded from: the CLUT generation and the state fields it depends on.
+    uint64_t m_lastClutKey[2] = {~0ull, ~0ull};
     std::vector<uint32_t> m_binCounts;
+    std::vector<uint32_t> m_binTiles; // tiles with primitives in the batch
     std::vector<std::pair<uint32_t, uint32_t>> m_binPairs;
 
     GSTransferCommand m_transfer{};
@@ -195,4 +239,6 @@ private:
     // Coverage and cost counters (PS2X_GS_STATS-style report every 600 presents).
     uint64_t m_gpuPrims = 0, m_cpuPrims = 0, m_gpuBatches = 0, m_downloads = 0, m_presents = 0;
     uint64_t m_fallbacks[static_cast<size_t>(Fallback::Count)] = {};
+    uint64_t m_flushes[static_cast<size_t>(FlushReason::Count)] = {};
+    uint64_t m_slotWaits = 0;
 };

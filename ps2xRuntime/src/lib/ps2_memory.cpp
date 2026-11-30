@@ -10,6 +10,9 @@
 #include <string>
 #include <vector>
 
+// Bumped whenever m_ioRegisters is cleared (cached pointers into it become stale).
+static uint64_t g_ioRegisterEpoch = 0;
+
 namespace
 {
     inline void inRange(uint32_t offset, size_t bytes, size_t regionSize, const char *op, uint32_t address)
@@ -359,6 +362,7 @@ bool PS2Memory::initialize(size_t ramSize)
 
         // Initialize I/O registers
         m_ioRegisters.clear();
+        ++g_ioRegisterEpoch;
 
         // Initialize GS registers
         memset(&gs_regs, 0, sizeof(gs_regs));
@@ -425,9 +429,21 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
 
     constexpr uint32_t kGifStat = 0x10003020u;
     constexpr uint32_t kGifFqcMask = 0x1F000000u;
-    auto gifStatIt = m_ioRegisters.find(kGifStat);
-    if (gifStatIt != m_ioRegisters.end())
-        gifStatIt->second &= ~kGifFqcMask;
+    {
+        // Cached like serviceIpuDma's CHCR (this runs on every cycle advance).
+        static thread_local const void *s_owner = nullptr;
+        static thread_local uint64_t s_epoch = ~0ull;
+        static thread_local uint32_t *s_gifStat = nullptr;
+        if (s_owner != this || s_epoch != g_ioRegisterEpoch || !s_gifStat)
+        {
+            auto it = m_ioRegisters.find(kGifStat);
+            s_gifStat = it != m_ioRegisters.end() ? &it->second : nullptr;
+            s_owner = this;
+            s_epoch = g_ioRegisterEpoch;
+        }
+        if (s_gifStat)
+            *s_gifStat &= ~kGifFqcMask;
+    }
 
     uint32_t interruptMask = 0u;
     for (size_t index = 0; index < m_eeTimers.size(); ++index)
@@ -1969,7 +1985,18 @@ size_t PS2Memory::pullToIpu(uint8_t *destination, size_t maxQuadwords)
 void PS2Memory::serviceIpuDma()
 {
     static constexpr uint32_t kFromIpu = 0x1000B000u;
-    uint32_t &chcr = m_ioRegisters[kFromIpu];
+    // Runs on every cycle advance; nearly always the channel is idle. Map entries keep their
+    // address until the map is cleared, so the CHCR lookup is cached per map and epoch.
+    static thread_local const void *s_owner = nullptr;
+    static thread_local uint64_t s_epoch = ~0ull;
+    static thread_local uint32_t *s_chcr = nullptr;
+    if (s_owner != this || s_epoch != g_ioRegisterEpoch)
+    {
+        s_chcr = &m_ioRegisters[kFromIpu];
+        s_owner = this;
+        s_epoch = g_ioRegisterEpoch;
+    }
+    uint32_t &chcr = *s_chcr;
     if ((chcr & 0x100u) == 0u)
         return;
     uint32_t &madr = m_ioRegisters[kFromIpu + 0x10u];

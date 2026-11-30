@@ -3013,6 +3013,12 @@ uint32_t GSCpuBackend::LookupCLUT(const GSDrawState &state,
     return 0xFFFF00FFu;
 }
 
+uint64_t GSCpuBackend::ClutGeneration() const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_clutGeneration;
+}
+
 void GSCpuBackend::ExpandClutTo(const GSDrawState &state, uint32_t *rgba)
 {
     std::lock_guard<std::mutex> lock(m_mutex);

@@ -58,7 +58,7 @@ layout(std430, set = 0, binding = 5) readonly buffer TilePrims { uint tilePrims[
 layout(std430, set = 0, binding = 6) readonly buffer Cluts { uint cluts[]; };
 // PS2X_GS_DEBUG_PIXEL: records of every stage at one pixel (dbgX < 0: off).
 layout(std430, set = 0, binding = 7) buffer Debug { uint dbgCount; uint dbgPad0, dbgPad1, dbgPad2; uvec4 dbg[]; };
-layout(push_constant) uniform Push { int dbgX; int dbgY; } pc;
+layout(push_constant) uniform Push { int dbgX; int dbgY; uint tileBase; } pc;
 bool g_dbg = false;
 void dbgRecord(uvec4 r)
 {
@@ -620,7 +620,7 @@ void drawSprite(Prim p, State st, int x, int y)
 
 void main()
 {
-    const uvec4 tile = tiles[gl_WorkGroupID.x];
+    const uvec4 tile = tiles[pc.tileBase + gl_WorkGroupID.x];
     const int x = int(tile.x & 0xFFFFu) + int(gl_LocalInvocationID.x);
     const int y = int(tile.x >> 16u) + int(gl_LocalInvocationID.y);
     for (uint i = 0u; i < tile.z; ++i)
