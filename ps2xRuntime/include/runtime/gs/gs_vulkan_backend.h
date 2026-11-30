@@ -56,6 +56,9 @@ public:
     static constexpr uint32_t kPageSize = 8192u;
     static constexpr uint32_t kPageCount = 512u;
     using PageSet = std::bitset<kPageCount>;
+    // 256-byte GS blocks, for the exact overlap tests behind the page tests.
+    static constexpr uint32_t kBlockCount = 16384u;
+    using BlockSet = std::bitset<kBlockCount>;
 
 private:
     struct Buffer
@@ -98,11 +101,19 @@ private:
         uint32_t pad0, pad1;
     };
 
-    // Pages a primitive touches, and how.
+    // Pages a primitive touches, and how; and the pixel/texel rectangles they came from, for the
+    // block-exact overlap test when pages are shared.
+    struct Rect
+    {
+        int x0, y0, x1, y1;
+    };
     struct PrimitivePages
     {
         PageSet frame, depth, texture;
         bool depthUsed = false;
+        Rect target{};
+        Rect texels[4]{};
+        int texelRects = 0;
     };
 
     enum class Fallback : uint8_t
@@ -143,6 +154,7 @@ private:
         Capacity,
         CpuAccess,  // CPU-side work touches pages the batch draws or samples
         Explicit,   // Flush/Sync/Reset/Present/verification
+        Hazard,     // it draws over pages an earlier primitive of the batch samples
         Count
     };
 
@@ -181,6 +193,13 @@ private:
     void reportStats();
 
     static PageSet pagesForRect(uint32_t psm, uint32_t block, uint32_t bw, int x0, int y0, int x1, int y1);
+    // Adds the blocks of a rectangle; false when the layout is not modelled (callers then assume overlap).
+    static bool addBlocksForRect(BlockSet &blocks, uint32_t psm, uint32_t block, uint32_t bw, const Rect &rect);
+    // Whether two rectangles of local memory share a block, given that they share a page.
+    bool blocksOverlap(uint32_t psmA, uint32_t blockA, uint32_t bwA, const Rect *a, int na, uint32_t psmB, uint32_t blockB,
+                       uint32_t bwB, const Rect &b);
+    // PS2X_GS_SELFTEST: addBlocksForRect against the CPU's pixel addressing.
+    void checkBlockLayout();
     static PageSet allPages();
     PageSet transferWritePages() const;
     PageSet transferReadPages() const;
@@ -190,6 +209,9 @@ private:
     ps2vk::Context m_vk;
     bool m_created = false;
     Buffer m_vram, m_shadow, m_tables, m_debug;
+    // Copies of the pages the batch's feedback primitives sample, taken before it draws.
+    Buffer m_snapshot;
+    bool m_gpuFeedback = true; // PS2X_GS_FEEDBACK_CPU=1 draws feedback primitives on the CPU instead
     Slot m_slots[kSlots];
     uint32_t m_nextSlot = 0;
     Slot *m_open = nullptr;
@@ -215,6 +237,7 @@ private:
     std::vector<GpuState> m_batchStates;
     std::vector<uint32_t> m_batchCluts;
     PageSet m_batchWritten, m_batchRead;
+    PageSet m_batchSnapshot; // pages copied to m_snapshot before the batch draws
     bool m_batchHasTarget = false;
     uint32_t m_batchFbp = 0, m_batchFbw = 0, m_batchFpsm = 0, m_batchZbp = 0, m_batchZpsm = 0;
     uint32_t m_lastClut[256] = {};
@@ -237,8 +260,11 @@ private:
     uint64_t m_verifyBatches = 0, m_verifyMismatches = 0;
 
     // Coverage and cost counters (PS2X_GS_STATS-style report every 600 presents).
+    uint64_t m_snapshotPrims = 0, m_snapshotPages = 0;
     uint64_t m_gpuPrims = 0, m_cpuPrims = 0, m_gpuBatches = 0, m_downloads = 0, m_presents = 0;
     uint64_t m_fallbacks[static_cast<size_t>(Fallback::Count)] = {};
     uint64_t m_flushes[static_cast<size_t>(FlushReason::Count)] = {};
     uint64_t m_slotWaits = 0;
+    uint64_t m_rescued[2] = {}; // page overlap that the block test cleared: target, feedback
+    BlockSet m_scratchBlocks;
 };
