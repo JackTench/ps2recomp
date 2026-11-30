@@ -1,6 +1,7 @@
 #include <array>
 
 #include "runtime/gs/ps2_gs_memory.h"
+#include "runtime/gs/ps2_gs_upload.h"
 
 namespace GSMem
 {
@@ -408,6 +409,48 @@ namespace GSMem
             return FetchQuad<Z16S, PageTableZ16S>;
         default:
             return FetchNoQuad;
+        }
+    }
+
+    namespace
+    {
+        // srcBytes 0 = nibbles (low first).
+        template <PixelStorageMode psm, const auto &table, u32 srcBytes>
+        void WriteImageRow(u8 *vram, u32 bp, u32 bw, u32 x, u32 y, const u8 *src, u32 srcNibble, u32 count)
+        {
+            for (u32 i = 0; i < count; ++i)
+            {
+                u32 value = 0;
+                if constexpr (srcBytes == 0u)
+                {
+                    const u32 n = srcNibble + i;
+                    value = (src[n >> 1] >> ((n & 1u) * 4u)) & 0x0Fu;
+                }
+                else
+                    std::memcpy(&value, src + i * srcBytes, srcBytes);
+                PixelStorageTraits<psm>::Write(table, vram, bp, bw, x + i, y, value);
+            }
+        }
+    }
+
+    ImageRowWriteFn ImageRowWriter(u32 psm)
+    {
+        switch (psm)
+        {
+        case 0x00: return WriteImageRow<C32, PageTableC32, 4u>;
+        case 0x01: return WriteImageRow<C24, PageTableC32, 3u>;
+        case 0x02: return WriteImageRow<C16, PageTableC16, 2u>;
+        case 0x0A: return WriteImageRow<C16S, PageTableC16S, 2u>;
+        case 0x13: return WriteImageRow<P8, PageTableP8, 1u>;
+        case 0x14: return WriteImageRow<P4, PageTableP4, 0u>;
+        case 0x1B: return WriteImageRow<P8H, PageTableC32, 1u>;
+        case 0x24: return WriteImageRow<P4HL, PageTableC32, 0u>;
+        case 0x2C: return WriteImageRow<P4HH, PageTableC32, 0u>;
+        case 0x30: return WriteImageRow<Z32, PageTableZ32, 4u>;
+        case 0x31: return WriteImageRow<Z24, PageTableZ32, 3u>;
+        case 0x32: return WriteImageRow<Z16, PageTableZ16, 2u>;
+        case 0x3A: return WriteImageRow<Z16S, PageTableZ16S, 2u>;
+        default: return nullptr;
         }
     }
 

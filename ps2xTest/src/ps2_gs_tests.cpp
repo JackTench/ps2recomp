@@ -3205,6 +3205,81 @@ void register_ps2_gs_tests()
             t.IsTrue(serial == render(4u, true), "a GS thread must produce byte-identical VRAM to drawing in place");
         });
 
+        tc.Run("GS image uploads write whole row runs exactly as per-pixel writes", [](TestCase &t)
+        {
+            // Every transfer format, odd widths, rows that wrap, uploads split at arbitrary byte counts
+            // (mid-pixel for the multi-byte formats), on top of random memory (CT24 and the 4-bit
+            // formats keep the bits around what they write).
+            uint32_t seed = 0xC0FFEEu;
+            auto next = [&]()
+            {
+                seed = seed * 1664525u + 1013904223u;
+                return seed >> 8;
+            };
+            struct Format
+            {
+                uint32_t psm;
+                uint32_t bits;
+                void (*write)(uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+            };
+            const Format formats[] = {
+                {GS_PSM_CT32, 32u, GSMem::WriteCT32}, {GS_PSM_CT24, 24u, GSMem::WriteCT24}, {GS_PSM_CT16, 16u, GSMem::WriteCT16},
+                {GS_PSM_CT16S, 16u, GSMem::WriteCT16S}, {GS_PSM_T8, 8u, GSMem::WriteP8}, {GS_PSM_T8H, 8u, GSMem::WriteP8H},
+                {GS_PSM_T4, 4u, GSMem::WriteP4}, {GS_PSM_T4HL, 4u, GSMem::WriteP4HL}, {GS_PSM_T4HH, 4u, GSMem::WriteP4HH},
+                {GS_PSM_Z32, 32u, GSMem::WriteZ32}, {GS_PSM_Z24, 24u, GSMem::WriteZ24}, {GS_PSM_Z16, 16u, GSMem::WriteZ16},
+                {GS_PSM_Z16S, 16u, GSMem::WriteZ16S},
+            };
+            for (const Format &f : formats)
+            {
+                for (int round = 0; round < 8; ++round)
+                {
+                    std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE);
+                    for (uint8_t &b : vram)
+                        b = static_cast<uint8_t>(next());
+                    std::vector<uint8_t> expected = vram;
+
+                    GSTransferCommand upload{};
+                    upload.bitbltbuf.dbp = next() % 16384u;
+                    upload.bitbltbuf.dbw = 1u + next() % 10u;
+                    upload.bitbltbuf.dpsm = static_cast<uint8_t>(f.psm);
+                    upload.trxpos.dsax = next() % 300u;
+                    upload.trxpos.dsay = next() % 300u;
+                    upload.trxreg.rrw = 1u + next() % 97u;
+                    upload.trxreg.rrh = 1u + next() % 37u;
+                    upload.direction = 0u;
+                    const uint32_t pixels = upload.trxreg.rrw * upload.trxreg.rrh;
+                    std::vector<uint8_t> data((pixels * f.bits + 7u) / 8u);
+                    for (uint8_t &b : data)
+                        b = static_cast<uint8_t>(next());
+
+                    for (uint32_t p = 0; p < pixels; ++p)
+                    {
+                        uint32_t value = 0u;
+                        if (f.bits == 4u)
+                            value = (data[p / 2u] >> ((p & 1u) * 4u)) & 0x0Fu;
+                        else
+                            std::memcpy(&value, data.data() + p * (f.bits / 8u), f.bits / 8u);
+                        f.write(expected.data(), upload.bitbltbuf.dbp, upload.bitbltbuf.dbw, upload.trxpos.dsax + p % upload.trxreg.rrw,
+                                upload.trxpos.dsay + p / upload.trxreg.rrw, value);
+                    }
+
+                    GSCpuBackend gs;
+                    gs.Initialize(vram.data(), static_cast<uint32_t>(vram.size()));
+                    gs.BeginTransfer(upload);
+                    for (size_t at = 0; at < data.size();)
+                    {
+                        const size_t chunk = std::min<size_t>(data.size() - at, 1u + next() % 700u);
+                        gs.UploadImage(data.data() + at, static_cast<uint32_t>(chunk));
+                        at += chunk;
+                    }
+                    std::vector<uint8_t> out;
+                    gs.SnapshotVram(out);
+                    t.IsTrue(out == expected, "upload psm=" + std::to_string(f.psm) + " round " + std::to_string(round) +
+                                                  " must match per-pixel writes");
+                }
+            }
+        });
+
         tc.Run("GS row ranges balanced by pixel count draw the same as one thread", [](TestCase &t)
         {
             // Work piled into a few rows (and one primitive spanning all of them) moves the cuts between

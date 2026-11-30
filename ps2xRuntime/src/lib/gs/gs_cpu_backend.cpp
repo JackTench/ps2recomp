@@ -1,4 +1,5 @@
 #include "runtime/gs/gs_cpu_backend.h"
+#include "runtime/gs/ps2_gs_upload.h"
 #include "ThreadNaming.h"
 #include "runtime/gs/ps2_gs_common.h"
 #include "runtime/gs/ps2_gs_psmct16.h"
@@ -3892,6 +3893,19 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
         break;
     }
 
+    // Whole runs of a row at a time. WriteVramUnlocked's texture cache check (snapshot a live cached
+    // page before its first write) is made once for the transfer: nothing else writes in between.
+    const GSMem::ImageRowWriteFn rowWriter = GSMem::ImageRowWriter(dpsm);
+    if (rowWriter)
+    {
+        uint32_t livePage = 0u;
+        if (m_texturePageCache.LivePage(livePage) &&
+            spanHasPage(pageSpan(dbp, dbw, dpsm, dsax, m_transfer.trxpos.dsay, dsax + rrw - 1u, m_transfer.trxpos.dsay + m_transfer.trxreg.rrh - 1u),
+                        livePage / GSMem::TexturePageCache::kPageSize))
+            m_texturePageCache.Snapshot(m_vram);
+    }
+    auto pixelsLeft = [&]() { return m_transferState.totalPixels - m_transferState.copiedPixels; };
+
     if (bytesPerPixel != 0u)
     {
         auto writeDirectPixel = [&](const uint8_t *bytes)
@@ -3914,16 +3928,57 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
             writeDirectPixel(m_uploadCarry.data());
         }
 
-        while (m_transferState.direction == 0u && sizeBytes - offset >= bytesPerPixel)
+        if (rowWriter)
         {
-            writeDirectPixel(data + offset);
-            offset += bytesPerPixel;
+            while (m_transferState.direction == 0u && sizeBytes - offset >= bytesPerPixel)
+            {
+                const uint32_t n = std::min({rrw - column, (sizeBytes - offset) / bytesPerPixel, pixelsLeft()});
+                rowWriter(m_vram, dbp, dbw, m_transferState.x, m_transferState.y, data + offset, 0u, n);
+                offset += n * bytesPerPixel;
+                advancePixel(n);
+            }
+        }
+        else
+        {
+            while (m_transferState.direction == 0u && sizeBytes - offset >= bytesPerPixel)
+            {
+                writeDirectPixel(data + offset);
+                offset += bytesPerPixel;
+            }
         }
 
         if (m_transferState.direction == 0u && offset < sizeBytes)
         {
             m_uploadCarryBytes = sizeBytes - offset;
             std::memcpy(m_uploadCarry.data(), data + offset, m_uploadCarryBytes);
+        }
+        return;
+    }
+
+    if (rowWriter && (dpsm == GS_PSM_T8 || dpsm == GS_PSM_T8H))
+    {
+        while (offset < sizeBytes && m_transferState.direction == 0u)
+        {
+            const uint32_t n = std::min({rrw - column, sizeBytes - offset, pixelsLeft()});
+            rowWriter(m_vram, dbp, dbw, m_transferState.x, m_transferState.y, data + offset, 0u, n);
+            offset += n;
+            advancePixel(n);
+        }
+        return;
+    }
+    if (rowWriter)
+    {
+        // 4-bit: two pixels per byte, low nibble first; a byte can straddle two rows.
+        uint32_t nibble = 0u;
+        while (offset < sizeBytes && m_transferState.direction == 0u)
+        {
+            const uint32_t available = (sizeBytes - offset) * 2u - nibble;
+            const uint32_t n = std::min({rrw - column, available, pixelsLeft()});
+            rowWriter(m_vram, dbp, dbw, m_transferState.x, m_transferState.y, data + offset, nibble, n);
+            const uint32_t nibbles = nibble + n;
+            offset += nibbles / 2u;
+            nibble = nibbles & 1u;
+            advancePixel(n);
         }
         return;
     }
