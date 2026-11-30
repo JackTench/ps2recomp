@@ -1952,6 +1952,7 @@ void EeScheduler::processEvent(const EeEvent &event)
         ++m_vsyncTick;
         g_vsyncCount.store(m_vsyncTick, std::memory_order_relaxed);
         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
+        m_runtime.gs().vsync(); // a presentation point in the GS command stream
         if ((m_vsyncTick & 1u) != 0u)
         {
             m_runtime.memory().gs().csr.fetch_or(0x2000ull, std::memory_order_acq_rel);

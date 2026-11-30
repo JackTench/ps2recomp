@@ -8,7 +8,10 @@
 #include <cstdio>
 #include <cstring>
 #include <cfenv>
+#include <condition_variable>
 #include <iostream>
+#include <thread>
+#include "ThreadNaming.h"
 #include <sstream>
 
 namespace
@@ -105,6 +108,270 @@ namespace
     std::atomic<uint32_t> s_debugLocalCopyCount{0};
 }
 
+// --- GS thread ---------------------------------------------------------------------------------
+//
+// The EE thread is the producer: stream entry points copy their arguments into a byte ring and
+// return. The worker runs each record through the same public entry point (on the worker the
+// thread check passes straight through to the implementation), so threaded and unthreaded runs
+// execute the same code in the same order.
+
+namespace
+{
+    thread_local bool t_onGsWorker = false;
+
+    // Registers a GIF A+D write can reach whose state the EE observes (CSR/SIGLBLID) or that drive
+    // presentation. The producer applies them before queueing; the worker skips them.
+    bool isEeVisibleRegister(uint8_t reg)
+    {
+        return reg == GS_REG_SIGNAL || reg == GS_REG_FINISH || reg == GS_REG_LABEL || (reg >= 0x59u && reg <= 0x5cu) || reg == 0x5fu;
+    }
+
+    inline void cpuRelax()
+    {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+    }
+}
+
+struct GSThreadState
+{
+    enum class Cmd : uint32_t
+    {
+        Gif,
+        NativePacked,
+        Image,
+        Register,
+        ClearContext,
+        ClearActive,
+        Vsync,
+        Wrap,
+    };
+    struct Header
+    {
+        uint32_t cmd;
+        uint32_t payloadBytes;
+        uint64_t args[7];
+    };
+    static_assert(sizeof(Header) == 64u);
+    static constexpr size_t kAlign = 64u;
+    static constexpr size_t kRingBytes = 32u << 20;
+    static constexpr int kSpins = 4000;
+
+    explicit GSThreadState(GS &owner) : gs(owner), ring(kRingBytes) {}
+
+    GS &gs;
+    std::vector<uint8_t> ring;
+    alignas(64) std::atomic<uint64_t> head{0}; // bytes published by the producer
+    alignas(64) std::atomic<uint64_t> tail{0}; // bytes whose commands have finished running
+    alignas(64) std::atomic<bool> workerSleeping{false};
+    std::atomic<int> waiters{0}; // producers waiting for space, and drain() callers
+    std::atomic<bool> stop{false};
+    std::atomic<bool> latchRequested{false};
+    std::mutex sleepMutex;
+    std::condition_variable workerCv, waiterCv;
+    std::mutex produceMutex;
+    std::thread worker;
+
+    // EE-visible effects of a packet / register write, applied by the producer (definitions below).
+    static void prescanEeVisible(GS &gs, const uint8_t *data, uint32_t sizeBytes);
+    static void applyEeVisibleRegister(GS &gs, uint8_t reg, uint64_t value);
+    // Runs the backend's presentation for `request` and stores the frame for the presenter.
+    static void present(GS &gs, const GSPresentationRequest &request);
+
+    static size_t recordBytes(uint32_t payloadBytes)
+    {
+        return sizeof(Header) + ((static_cast<size_t>(payloadBytes) + kAlign - 1u) & ~(kAlign - 1u));
+    }
+
+    void wakeWorker()
+    {
+        if (workerSleeping.load(std::memory_order_seq_cst))
+        {
+            std::lock_guard<std::mutex> lock(sleepMutex);
+            workerCv.notify_one();
+        }
+    }
+
+    void wakeWaiters()
+    {
+        if (waiters.load(std::memory_order_seq_cst) != 0)
+        {
+            std::lock_guard<std::mutex> lock(sleepMutex);
+            waiterCv.notify_all();
+        }
+    }
+
+    // Blocks until `done` holds; the worker wakes waiters each time it retires a record.
+    template <typename Done>
+    void waitFor(Done done)
+    {
+        for (int i = 0; i < kSpins; ++i)
+        {
+            if (done())
+                return;
+            cpuRelax();
+        }
+        waiters.fetch_add(1, std::memory_order_seq_cst);
+        {
+            std::unique_lock<std::mutex> lock(sleepMutex);
+            waiterCv.wait(lock, done);
+        }
+        waiters.fetch_sub(1, std::memory_order_seq_cst);
+    }
+
+    void drain()
+    {
+        if (t_onGsWorker)
+            return;
+        const uint64_t target = head.load(std::memory_order_acquire);
+        waitFor([&] { return tail.load(std::memory_order_acquire) >= target; });
+    }
+
+    void execute(const Header &h, const uint8_t *payload)
+    {
+        switch (static_cast<Cmd>(h.cmd))
+        {
+        case Cmd::Gif:
+            gs.processGIFPacket(payload, h.payloadBytes);
+            break;
+        case Cmd::NativePacked:
+            gs.processNativePackedGIFPacket(payload, h.payloadBytes);
+            break;
+        case Cmd::Image:
+            gs.uploadImageNative(h.args[0], h.args[1], h.args[2], h.args[3], payload, h.payloadBytes);
+            break;
+        case Cmd::Register:
+            gs.writeRegister(static_cast<uint8_t>(h.args[0]), h.args[1]);
+            break;
+        case Cmd::ClearContext:
+            gs.clearFramebufferContext(static_cast<uint32_t>(h.args[0]), static_cast<uint32_t>(h.args[1]));
+            break;
+        case Cmd::ClearActive:
+            gs.clearActiveFramebuffer(static_cast<uint32_t>(h.args[0]));
+            break;
+        case Cmd::Vsync:
+            if (latchRequested.exchange(false, std::memory_order_acq_rel))
+                latch(payload);
+            break;
+        case Cmd::Wrap:
+            break;
+        }
+    }
+
+    // A frame for the presenter, as the GS memory stands at this vblank.
+    void latch(const uint8_t *payload)
+    {
+        uint64_t regs[8];
+        std::memcpy(regs, payload, sizeof(regs));
+        GSPresentationRequest request{};
+        {
+            std::lock_guard<std::recursive_mutex> lock(gs.m_stateMutex);
+            if (!gs.m_backend || !gs.m_privRegs)
+                return;
+            request = gs.buildPresentationRequestUnlocked();
+        }
+        request.pmode = regs[0];
+        request.smode2 = regs[1];
+        request.dispfb1 = regs[2];
+        request.display1 = regs[3];
+        request.dispfb2 = regs[4];
+        request.display2 = regs[5];
+        request.bgcolor = regs[6];
+        request.vsyncTick = regs[7];
+        present(gs, request);
+    }
+
+    // Queues one command; a payload too large for the ring runs here once the queue has drained.
+    void push(Cmd cmd, std::initializer_list<uint64_t> args, const uint8_t *payload = nullptr, uint32_t payloadBytes = 0u)
+    {
+        Header h{};
+        h.cmd = static_cast<uint32_t>(cmd);
+        h.payloadBytes = payloadBytes;
+        size_t i = 0;
+        for (uint64_t a : args)
+            h.args[i++] = a;
+
+        std::lock_guard<std::mutex> produce(produceMutex);
+        const size_t record = recordBytes(payload ? payloadBytes : 0u);
+        if (record > kRingBytes / 2u)
+        {
+            drain();
+            t_onGsWorker = true;
+            execute(h, payload);
+            t_onGsWorker = false;
+            return;
+        }
+        uint64_t at = head.load(std::memory_order_relaxed);
+        size_t pos = static_cast<size_t>(at % kRingBytes);
+        const size_t room = kRingBytes - pos;
+        const size_t need = record + (record > room ? room : 0u);
+        waitFor([&] { return kRingBytes - (at - tail.load(std::memory_order_acquire)) >= need; });
+        if (record > room)
+        {
+            Header wrap{};
+            wrap.cmd = static_cast<uint32_t>(Cmd::Wrap);
+            std::memcpy(ring.data() + pos, &wrap, sizeof(wrap));
+            at += room;
+            pos = 0u;
+        }
+        std::memcpy(ring.data() + pos, &h, sizeof(h));
+        if (payload && payloadBytes != 0u)
+            std::memcpy(ring.data() + pos + sizeof(h), payload, payloadBytes);
+        head.store(at + record, std::memory_order_seq_cst);
+        wakeWorker();
+    }
+
+    void run()
+    {
+        ThreadNaming::SetCurrentThreadName("GSStream");
+        t_onGsWorker = true;
+        std::fesetround(FE_TONEAREST);
+        for (;;)
+        {
+            const uint64_t at = tail.load(std::memory_order_relaxed);
+            if (head.load(std::memory_order_acquire) == at)
+            {
+                bool ready = false;
+                for (int i = 0; i < kSpins && !ready; ++i)
+                {
+                    cpuRelax();
+                    ready = head.load(std::memory_order_acquire) != at;
+                }
+                if (!ready)
+                {
+                    workerSleeping.store(true, std::memory_order_seq_cst);
+                    {
+                        std::unique_lock<std::mutex> lock(sleepMutex);
+                        workerCv.wait(lock, [&] { return head.load(std::memory_order_seq_cst) != at || stop.load(); });
+                    }
+                    workerSleeping.store(false, std::memory_order_seq_cst);
+                }
+                if (head.load(std::memory_order_acquire) == at)
+                {
+                    if (stop.load())
+                        return;
+                    continue;
+                }
+            }
+            const size_t pos = static_cast<size_t>(at % kRingBytes);
+            Header h;
+            std::memcpy(&h, ring.data() + pos, sizeof(h));
+            size_t record;
+            if (static_cast<Cmd>(h.cmd) == Cmd::Wrap)
+                record = kRingBytes - pos;
+            else
+            {
+                execute(h, ring.data() + pos + sizeof(h));
+                record = recordBytes(h.payloadBytes);
+            }
+            tail.store(at + record, std::memory_order_seq_cst);
+            wakeWaiters();
+        }
+    }
+};
+
+
 
 GS::GS()
     : m_backend(std::make_unique<GSCpuBackend>())
@@ -125,6 +392,8 @@ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
 
 void GS::reset()
 {
+    if (m_thread)
+        m_thread->drain();
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     std::memset(m_ctx, 0, sizeof(m_ctx));
     m_prim = {};
@@ -527,6 +796,13 @@ GSPresentationRequest GS::buildPresentationRequestUnlocked() const
 
 void GS::latchHostPresentationFrame()
 {
+    if (m_thread)
+    {
+        // The GS thread latches at its next vblank (GS::vsync), in stream order; the presenter shows
+        // the newest latched frame meanwhile.
+        m_thread->latchRequested.store(true, std::memory_order_release);
+        return;
+    }
     GSPresentationRequest request{};
     {
         std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
@@ -540,15 +816,19 @@ void GS::latchHostPresentationFrame()
         }
         request = buildPresentationRequestUnlocked();
     }
+    GSThreadState::present(*this, request);
+}
 
+void GSThreadState::present(GS &gs, const GSPresentationRequest &request)
+{
     PresentationFrame frame{};
     {
-        std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
-        if (m_backend)
+        std::lock_guard<std::mutex> backendLock(gs.m_backendLifetimeMutex);
+        if (gs.m_backend)
         {
-            m_backend->Flush();
-            m_backend->Sync(GSSyncReason::Presentation);
-            frame = m_backend->Present(request);
+            gs.m_backend->Flush();
+            gs.m_backend->Sync(GSSyncReason::Presentation);
+            frame = gs.m_backend->Present(request);
         }
     }
 
@@ -559,20 +839,20 @@ void GS::latchHostPresentationFrame()
     const uint32_t height = frame.height;
     const bool usedPreferred = frame.usedPreferred;
     {
-        std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
-        m_hostPresentationFrame = std::move(frame.pixels);
-        m_hostPresentationWidth = width;
-        m_hostPresentationHeight = height;
-        m_hostPresentationDisplayFbp = displayFbp;
-        m_hostPresentationSourceFbp = sourceFbp;
-        m_hostPresentationUsedPreferred = usedPreferred;
-        m_hasHostPresentationFrame = hasFrame;
+        std::lock_guard<std::mutex> presentationLock(gs.m_presentationMutex);
+        gs.m_hostPresentationFrame = std::move(frame.pixels);
+        gs.m_hostPresentationWidth = width;
+        gs.m_hostPresentationHeight = height;
+        gs.m_hostPresentationDisplayFbp = displayFbp;
+        gs.m_hostPresentationSourceFbp = sourceFbp;
+        gs.m_hostPresentationUsedPreferred = usedPreferred;
+        gs.m_hasHostPresentationFrame = hasFrame;
     }
 
     if (hasFrame)
     {
-        std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
-        recordPresentDebugEventUnlocked(displayFbp, sourceFbp, width, height, usedPreferred);
+        std::lock_guard<std::recursive_mutex> lock(gs.m_stateMutex);
+        gs.recordPresentDebugEventUnlocked(displayFbp, sourceFbp, width, height, usedPreferred);
     }
 }
 
@@ -661,8 +941,166 @@ namespace
     };
 }
 
+
+GS::~GS()
+{
+    stopThread();
+}
+
+void GS::startThread()
+{
+    if (m_thread)
+        return;
+    m_thread = std::make_unique<GSThreadState>(*this);
+    m_thread->worker = std::thread([state = m_thread.get()] { state->run(); });
+    std::cerr << "[gs] GS thread started" << std::endl;
+}
+
+void GS::stopThread()
+{
+    if (!m_thread)
+        return;
+    m_thread->drain();
+    m_thread->stop.store(true);
+    {
+        std::lock_guard<std::mutex> lock(m_thread->sleepMutex);
+        m_thread->workerCv.notify_all();
+    }
+    if (m_thread->worker.joinable())
+        m_thread->worker.join();
+    m_thread.reset();
+}
+
+bool GS::isThreaded() const
+{
+    return m_thread != nullptr;
+}
+
+void GS::drain()
+{
+    if (m_thread)
+        m_thread->drain();
+}
+
+void GS::vsync()
+{
+    if (!m_thread || !m_privRegs)
+        return;
+    // The display registers as the EE left them at this vblank.
+    const uint64_t regs[8] = {m_privRegs->pmode, m_privRegs->smode2, m_privRegs->dispfb1, m_privRegs->display1,
+                              m_privRegs->dispfb2, m_privRegs->display2, m_privRegs->bgcolor,
+                              m_privRegs->vsyncTick.load(std::memory_order_acquire)};
+    m_thread->push(GSThreadState::Cmd::Vsync, {}, reinterpret_cast<const uint8_t *>(regs), sizeof(regs));
+}
+
+// Applies what a packet does to EE-visible registers before it is queued (see isEeVisibleRegister):
+// only PACKED A+D entries can address them. Mirrors processGIFPacket's walk, including where a
+// truncated packet stops.
+void GSThreadState::prescanEeVisible(GS &gs, const uint8_t *data, uint32_t sizeBytes)
+{
+    uint32_t offset = 0;
+    while (offset + 16u <= sizeBytes)
+    {
+        const uint64_t tagLo = loadLE64(data + offset);
+        const uint64_t tagHi = loadLE64(data + offset + 8u);
+        offset += 16u;
+        const uint32_t nloop = static_cast<uint32_t>(tagLo & 0x7FFFu);
+        const uint8_t flg = static_cast<uint8_t>((tagLo >> 58) & 0x3u);
+        uint32_t nreg = static_cast<uint32_t>((tagLo >> 60) & 0xFu);
+        if (nreg == 0u)
+            nreg = 16u;
+        if (flg == GIF_FMT_PACKED)
+        {
+            bool addressAndData = false;
+            for (uint32_t i = 0; i < nreg; ++i)
+                addressAndData |= ((tagHi >> (i * 4u)) & 0xFu) == 0xEu;
+            const uint64_t bytes = static_cast<uint64_t>(nloop) * nreg * 16u;
+            if (!addressAndData)
+            {
+                if (offset + bytes > sizeBytes)
+                    return;
+                offset += static_cast<uint32_t>(bytes);
+                continue;
+            }
+            for (uint32_t loop = 0; loop < nloop; ++loop)
+                for (uint32_t r = 0; r < nreg; ++r)
+                {
+                    if (offset + 16u > sizeBytes)
+                        return;
+                    if (((tagHi >> (r * 4u)) & 0xFu) == 0xEu)
+                    {
+                        const uint8_t reg = static_cast<uint8_t>(loadLE64(data + offset + 8u) & 0xFFu);
+                        if (isEeVisibleRegister(reg))
+                            applyEeVisibleRegister(gs, reg, loadLE64(data + offset));
+                    }
+                    offset += 16u;
+                }
+        }
+        else if (flg == GIF_FMT_REGLIST)
+        {
+            const uint64_t words = static_cast<uint64_t>(nloop) * nreg;
+            if (offset + words * 8u > sizeBytes)
+                return;
+            offset += static_cast<uint32_t>(words * 8u + ((words & 1u) ? 8u : 0u));
+        }
+        else
+        {
+            uint32_t imageBytes = nloop * 16u;
+            if (offset + imageBytes > sizeBytes)
+                imageBytes = sizeBytes - offset;
+            offset += imageBytes;
+        }
+    }
+}
+
+void GSThreadState::applyEeVisibleRegister(GS &gs, uint8_t reg, uint64_t value)
+{
+    GSRegisters *const m_privRegs = gs.m_privRegs;
+    if (!m_privRegs)
+        return;
+    switch (reg)
+    {
+    case GS_REG_SIGNAL:
+    {
+        const uint32_t id = static_cast<uint32_t>(value & 0xFFFFFFFF);
+        const uint32_t mask = static_cast<uint32_t>(value >> 32);
+        uint32_t lo = static_cast<uint32_t>(m_privRegs->siglblid & 0xFFFFFFFF);
+        lo = (lo & ~mask) | (id & mask);
+        m_privRegs->siglblid = (m_privRegs->siglblid & 0xFFFFFFFF00000000ULL) | lo;
+        m_privRegs->csr.fetch_or(0x1);
+        break;
+    }
+    case GS_REG_FINISH:
+        m_privRegs->csr.fetch_or(0x2);
+        break;
+    case GS_REG_LABEL:
+    {
+        const uint32_t id = static_cast<uint32_t>(value & 0xFFFFFFFF);
+        const uint32_t mask = static_cast<uint32_t>(value >> 32);
+        uint32_t hi = static_cast<uint32_t>(m_privRegs->siglblid >> 32);
+        hi = (hi & ~mask) | (id & mask);
+        m_privRegs->siglblid = (static_cast<uint64_t>(hi) << 32) | (m_privRegs->siglblid & 0xFFFFFFFF);
+        break;
+    }
+    case 0x59: m_privRegs->dispfb1 = value; break;
+    case 0x5a: m_privRegs->display1 = value; break;
+    case 0x5b: m_privRegs->dispfb2 = value; break;
+    case 0x5c: m_privRegs->display2 = value; break;
+    case 0x5f: m_privRegs->bgcolor = value; break;
+    default: break;
+    }
+}
+
 void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 {
+    if (m_thread && !t_onGsWorker)
+    {
+        if (!data || sizeBytes < 16u)
+            return;
+        GSThreadState::prescanEeVisible(*this, data, sizeBytes);
+        m_thread->push(GSThreadState::Cmd::Gif, {}, data, sizeBytes);
+        return;
+    }
     GsRoundingScope rounding;
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     if (!data || sizeBytes < 16 || !m_backend)
@@ -763,6 +1201,14 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 
 bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 {
+    if (m_thread && !t_onGsWorker)
+    {
+        if (!data || sizeBytes < 16u || !m_backend || !validatePackedGifPacket(data, sizeBytes))
+            return false;
+        GSThreadState::prescanEeVisible(*this, data, sizeBytes);
+        m_thread->push(GSThreadState::Cmd::NativePacked, {}, data, sizeBytes);
+        return true;
+    }
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     if (!data || sizeBytes < 16u || !m_backend)
         return false;
@@ -808,6 +1254,12 @@ void GS::uploadImageNative(uint64_t bitbltbuf,
                            const uint8_t *data,
                            uint32_t sizeBytes)
 {
+    if (m_thread && !t_onGsWorker)
+    {
+        if (data && sizeBytes != 0u)
+            m_thread->push(GSThreadState::Cmd::Image, {bitbltbuf, trxpos, trxreg, trxdir}, data, sizeBytes);
+        return;
+    }
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     uploadImageNativeUnlocked(bitbltbuf, trxpos, trxreg, trxdir, data, sizeBytes);
 }
@@ -1086,6 +1538,13 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
 
 void GS::writeRegister(uint8_t regAddr, uint64_t value)
 {
+    if (m_thread && !t_onGsWorker)
+    {
+        if (isEeVisibleRegister(regAddr))
+            GSThreadState::applyEeVisibleRegister(*this, regAddr, value);
+        m_thread->push(GSThreadState::Cmd::Register, {regAddr, value});
+        return;
+    }
     GsRoundingScope rounding;
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     writeRegisterUnlocked(regAddr, value);
@@ -1489,7 +1948,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     }
     case GS_REG_SIGNAL:
     {
-        if (m_privRegs)
+        if (m_privRegs && !t_onGsWorker)
         {
             uint32_t id = static_cast<uint32_t>(value & 0xFFFFFFFF);
             uint32_t mask = static_cast<uint32_t>(value >> 32);
@@ -1507,13 +1966,13 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
             m_backend->Flush();
             m_backend->Sync(GSSyncReason::Finish);
         }
-        if (m_privRegs)
+        if (m_privRegs && !t_onGsWorker)
             m_privRegs->csr.fetch_or(0x2);
         break;
     }
     case GS_REG_LABEL:
     {
-        if (m_privRegs)
+        if (m_privRegs && !t_onGsWorker)
         {
             uint32_t id = static_cast<uint32_t>(value & 0xFFFFFFFF);
             uint32_t mask = static_cast<uint32_t>(value >> 32);
@@ -1524,23 +1983,23 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
         break;
     }
     case 0x59:
-        if (m_privRegs)
+        if (m_privRegs && !t_onGsWorker)
             m_privRegs->dispfb1 = value;
         break;
     case 0x5a:
-        if (m_privRegs)
+        if (m_privRegs && !t_onGsWorker)
             m_privRegs->display1 = value;
         break;
     case 0x5b:
-        if (m_privRegs)
+        if (m_privRegs && !t_onGsWorker)
             m_privRegs->dispfb2 = value;
         break;
     case 0x5c:
-        if (m_privRegs)
+        if (m_privRegs && !t_onGsWorker)
             m_privRegs->display2 = value;
         break;
     case 0x5f:
-        if (m_privRegs)
+        if (m_privRegs && !t_onGsWorker)
             m_privRegs->bgcolor = value;
         break;
     default:
@@ -1643,24 +2102,38 @@ void GS::processImageData(const uint8_t *data, uint32_t sizeBytes)
 
 bool GS::clearFramebufferContext(uint32_t contextIndex, uint32_t rgba)
 {
+    if (m_thread && !t_onGsWorker)
+    {
+        m_thread->push(GSThreadState::Cmd::ClearContext, {contextIndex, rgba});
+        return true;
+    }
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     return m_backend && m_backend->ClearFramebuffer(m_ctx[(contextIndex != 0u) ? 1 : 0], rgba);
 }
 
 bool GS::clearActiveFramebuffer(uint32_t rgba)
 {
+    if (m_thread && !t_onGsWorker)
+    {
+        m_thread->push(GSThreadState::Cmd::ClearActive, {rgba});
+        return true;
+    }
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     return m_backend && m_backend->ClearFramebuffer(activeContext(), rgba);
 }
 
 uint32_t GS::consumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
 {
+    if (m_thread)
+        m_thread->drain(); // reads and writes land after everything queued
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     return m_backend ? m_backend->ConsumeLocalToHostBytes(dst, maxBytes) : 0u;
 }
 
 void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
 {
+    if (m_thread)
+        m_thread->drain();
     if (!backend)
         backend = std::make_unique<GSCpuBackend>();
 
@@ -1690,12 +2163,16 @@ void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
 
 uint32_t GS::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
 {
+    if (m_thread)
+        m_thread->drain(); // reads and writes land after everything queued
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     return m_backend ? m_backend->ReadVram(psm, base, bw, x, y) : 0u;
 }
 
 void GS::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
 {
+    if (m_thread)
+        m_thread->drain(); // reads and writes land after everything queued
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     if (m_backend)
         m_backend->WriteVram(psm, base, bw, x, y, value);

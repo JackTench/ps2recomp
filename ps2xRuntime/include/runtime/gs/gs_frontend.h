@@ -96,11 +96,26 @@ struct GSDebugHistoryEntry
     bool usedPreferred = false;
 };
 
+struct GSThreadState;
+
 class GS
 {
 public:
     GS();
-    ~GS() = default;
+    ~GS();
+
+    // GS thread: once started, the stream entry points below (GIF packets, register writes, image
+    // uploads, clears) queue their data and return; a worker thread runs them in order. What the EE
+    // can observe (SIGNAL/FINISH/LABEL, display registers) is still applied before the call returns,
+    // and readbacks (local-to-host transfers, ReadVram) wait for the queue to drain.
+    void startThread();
+    void stopThread();
+    bool isThreaded() const;
+    // Waits until everything queued so far has run.
+    void drain();
+    // Called by the EE at the start of each vblank: the point in the stream where a frame is latched
+    // for the presenter.
+    void vsync();
 
     void init(uint8_t *vram, uint32_t vramSize, struct GSRegisters *privRegs = nullptr);
     void reset();
@@ -242,6 +257,9 @@ private:
     bool m_debugHistoryPaused = true;
 
     std::unique_ptr<GSRasterBackend> m_backend;
+
+    friend struct GSThreadState;
+    std::unique_ptr<GSThreadState> m_thread;
 };
 
 #endif

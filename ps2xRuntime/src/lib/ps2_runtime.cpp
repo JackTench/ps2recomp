@@ -2594,6 +2594,11 @@ void PS2Runtime::run()
             std::cerr << "[gs-vk] GPU rasterizer unavailable (" << error << "); using the CPU renderer" << std::endl;
     }
 
+    // The GS runs on its own thread: the EE queues GIF data and keeps going (PS2X_GS_THREAD=0 keeps it
+    // on the game thread).
+    if (const char *t = std::getenv("PS2X_GS_THREAD"); !t || t[0] != '0')
+        m_gs.startThread();
+
     std::thread gameThread([&]()
                            {
         ThreadNaming::SetCurrentThreadName("GameThread");
