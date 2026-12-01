@@ -1,4 +1,5 @@
 #include "runtime/host/host_platform.h"
+#include "runtime/ps2_timing.h"
 
 #include <algorithm>
 #include <atomic>
@@ -21,6 +22,10 @@ namespace ps2host
 
     float windowAspect()
     {
+        // Deterministic runs must not depend on the window's shape (a tiling window manager gives
+        // every run a different one): report "no window" so callers use their default.
+        if (ps2timing::deterministic())
+            return 0.0f;
         std::lock_guard<std::mutex> guard(g_inputLock);
         return g_input.windowHeight ? static_cast<float>(g_input.windowWidth) / static_cast<float>(g_input.windowHeight) : 0.0f;
     }

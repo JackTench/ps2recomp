@@ -95,7 +95,8 @@ namespace ps2host
     void publishInput(const InputState &state);
     InputState currentInput();
 
-    // Width / height of the window in pixels, or 0 when there is no window yet.
+    // Width / height of the window in pixels, or 0 when there is no window yet (always 0 in
+    // deterministic mode, so emulated state never depends on the window).
     float windowAspect();
     // Shape the presenter gives the frame: width / height of the picture on screen. The PS2
     // drew for a 4:3 TV whatever its framebuffer size (640x448 is not 4:3), so that is the
