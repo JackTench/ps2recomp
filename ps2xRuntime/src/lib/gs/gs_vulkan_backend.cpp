@@ -204,6 +204,19 @@ void GSVulkanBackend::waitSlot(Slot &slot)
         collectTimestamps(slot);
 }
 
+bool GSVulkanBackend::gpuIdle()
+{
+    // Everything submitted has finished: the open slot's segments would otherwise wait for more.
+    // PS2X_GS_EAGER=0: submit every 16 segments only.
+    static const bool eager = [] { const char *e = std::getenv("PS2X_GS_EAGER"); return !e || *e != '0'; }();
+    if (!eager)
+        return false;
+    for (const Slot &slot : m_slots)
+        if (slot.pending && &slot != m_open && vkGetFenceStatus(m_vk.device, slot.fence) != VK_SUCCESS)
+            return false;
+    return true;
+}
+
 void GSVulkanBackend::writeTimestamp(Slot &slot)
 {
     if (!m_gpuTiming)
@@ -1150,6 +1163,10 @@ bool GSVulkanBackend::buildPrimitive(const GSPrimitiveBatch &batch, GpuPrim &p, 
         int maxX = static_cast<int>(std::ceil(std::max({fx0, fx1, fx2})));
         int minY = static_cast<int>(std::floor(std::min({fy0, fy1, fy2}))) - lead;
         int maxY = static_cast<int>(std::ceil(std::max({fy0, fy1, fy2})));
+        // Wholly outside the scissor: no pixel to draw (clamped, it would become an edge pixel's
+        // bounds and cost a pass over that tile).
+        if (maxX < ctx.scissor.x0 || minX > ctx.scissor.x1 || maxY < ctx.scissor.y0 || minY > ctx.scissor.y1)
+            return false;
         minX = GSInternal::clampInt(minX, ctx.scissor.x0, ctx.scissor.x1);
         maxX = GSInternal::clampInt(maxX, ctx.scissor.x0, ctx.scissor.x1);
         minY = GSInternal::clampInt(minY, ctx.scissor.y0, ctx.scissor.y1);
@@ -1782,8 +1799,18 @@ void GSVulkanBackend::flushGpu(FlushReason reason)
         m_binCounts[tile] = first; // becomes the write cursor
         first += count;
     }
+    // Each entry: the primitive's index in the slot (high 16 bits) and its bounds clamped to the
+    // tile (4 bits each: x0, x1, y0, y1), so the shader skips primitives that miss a pixel without
+    // loading them (dense tiles of small primitives are mostly such skips).
+    static_assert(kSlotPrims <= 65536u, "tile entries hold 16-bit primitive indices");
     for (const auto &pair : m_binPairs)
-        m_tilePrimScratch[m_binCounts[pair.first]++] = primBase + pair.second;
+    {
+        const GpuPrim &prim = m_batchPrims[pair.second];
+        const int tx = static_cast<int>((pair.first % kTileGrid) * kTileSize), ty = static_cast<int>((pair.first / kTileGrid) * kTileSize);
+        const auto local = [](int v) { return static_cast<uint32_t>(std::clamp(v, 0, static_cast<int>(kTileSize) - 1)); };
+        const uint32_t box = local(prim.minX - tx) | (local(prim.maxX - tx) << 4u) | (local(prim.minY - ty) << 8u) | (local(prim.maxY - ty) << 12u);
+        m_tilePrimScratch[m_binCounts[pair.first]++] = ((primBase + pair.second) << 16u) | box;
+    }
     for (const uint32_t tile : m_binTiles)
         m_binCounts[tile] = 0u;
     std::memcpy(static_cast<uint32_t *>(slot->tiles.mapped) + tileBase * 4u, m_tileScratch.data(), m_tileScratch.size() * sizeof(uint32_t));
@@ -1937,7 +1964,7 @@ void GSVulkanBackend::flushGpu(FlushReason reason)
         submitOpen(); // the probes read results back per batch
         waitAll();
     }
-    else if (++slot->segments >= 16u)
+    else if (++slot->segments >= 16u || gpuIdle())
         submitOpen(); // keep the GPU busy while recording continues
 
     if (m_layers > 1u && !m_batchPrims.empty())

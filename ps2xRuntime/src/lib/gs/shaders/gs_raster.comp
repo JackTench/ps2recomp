@@ -1024,13 +1024,16 @@ void main()
         g_sampleX = 0.5 + float(g_layer % pc.scale) / float(pc.scale);
         g_sampleY = 0.5 + float(g_layer / pc.scale) / float(pc.scale);
     }
+    const uint lx = gl_LocalInvocationID.x, ly = gl_LocalInvocationID.y;
     for (uint i = 0u; i < tile.z; ++i)
     {
-        const Prim p = prims[tilePrims[tile.y + i]];
-        g_dbg = g_layer == 0u && pc.dbgX == x && pc.dbgY == y && !(x < p.minX || x > p.maxX || y < p.minY || y > p.maxY);
-        dbgRecord(uvec4(0u, tilePrims[tile.y + i], p.kind, p.state));
-        if (x < p.minX || x > p.maxX || y < p.minY || y > p.maxY)
+        // The primitive's index and its bounds within this tile (x0, x1, y0, y1: 4 bits each).
+        const uint e = tilePrims[tile.y + i];
+        if (lx < (e & 15u) || lx > ((e >> 4u) & 15u) || ly < ((e >> 8u) & 15u) || ly > ((e >> 12u) & 15u))
             continue;
+        const Prim p = prims[e >> 16u];
+        g_dbg = g_layer == 0u && pc.dbgX == x && pc.dbgY == y;
+        dbgRecord(uvec4(0u, e >> 16u, p.kind, p.state));
         const State st = states[p.state];
         g_epoch = p.epoch & 0x7FFFFFFFu;
         g_versioned = (p.epoch & 0x80000000u) != 0u;

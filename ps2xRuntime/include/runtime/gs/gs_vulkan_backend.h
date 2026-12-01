@@ -217,6 +217,8 @@ private:
     void submitOpen();
     void submitSlot(Slot &slot);
     void waitSlot(Slot &slot);
+    // Nothing submitted is still running on the GPU.
+    bool gpuIdle();
     void waitAll();
 
     bool createBuffer(Buffer &buffer, VkDeviceSize size, VkBufferUsageFlags usage, bool hostVisible, std::string &error,
