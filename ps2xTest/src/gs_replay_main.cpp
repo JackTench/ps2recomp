@@ -114,7 +114,7 @@ int main(int argc, char **argv)
         action.sa_flags = SA_RESTART | SA_SIGINFO;
         sigaction(SIGPROF, &action, nullptr);
         const pthread_t self = pthread_self();
-        sampler = std::thread([&] {
+        sampler = std::thread([&, self] {
             while (!done.load())
             {
                 pthread_kill(self, SIGPROF);

@@ -28,6 +28,55 @@
 #include <map>
 #include <memory>
 #include <vector>
+#include <atomic>
+#include <csignal>
+#include <execinfo.h>
+#include <pthread.h>
+#include <thread>
+
+// --profile: samples the replaying thread every millisecond (SIGPROF + backtrace through the unwind
+// tables) and writes ps2x_profile.txt in the runner's format (work/tools/symprof.py reads it).
+namespace
+{
+    constexpr uint32_t kMaxSamples = 400000;
+    constexpr int kDepth = 32;
+    void *g_samples[kMaxSamples][kDepth];
+    int g_depth[kMaxSamples];
+    std::atomic<uint32_t> g_count{0};
+
+    void sample(int, siginfo_t *, void *)
+    {
+        const uint32_t i = g_count.fetch_add(1);
+        if (i < kMaxSamples)
+            g_depth[i] = backtrace(g_samples[i], kDepth);
+    }
+
+    void writeProfile()
+    {
+        std::FILE *out = std::fopen("ps2x_profile.txt", "w");
+        if (!out)
+            return;
+        std::fprintf(out, "vblanks 0\n");
+        const uint32_t count = std::min(g_count.load(), kMaxSamples);
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            std::fprintf(out, "S");
+            // backtrace's own frame and the signal trampoline come first; symprof skips libc frames
+            for (int d = 1; d < g_depth[i]; ++d)
+                std::fprintf(out, " %p", g_samples[i][d]);
+            std::fprintf(out, "\n");
+        }
+        std::FILE *maps = std::fopen("/proc/self/maps", "r");
+        char line[512];
+        while (maps && std::fgets(line, sizeof(line), maps))
+            std::fprintf(out, "M %s", line);
+        if (maps)
+            std::fclose(maps);
+        std::fclose(out);
+        std::fprintf(stderr, "[gs-replay] wrote %u samples to ps2x_profile.txt\n", count);
+    }
+}
+
 
 namespace
 {
@@ -127,6 +176,43 @@ namespace
 
 int main(int argc, char **argv)
 {
+    // PS2X_VU_REPLAY_PROFILE=1: sample this thread every millisecond into ps2x_profile.txt.
+    std::atomic<bool> profileDone{false};
+    std::thread sampler;
+    const bool profile = std::getenv("PS2X_VU_REPLAY_PROFILE") != nullptr;
+    if (profile)
+    {
+        void *warm[4];
+        backtrace(warm, 4);
+        struct sigaction action{};
+        action.sa_sigaction = sample;
+        sigemptyset(&action.sa_mask);
+        action.sa_flags = SA_RESTART | SA_SIGINFO;
+        sigaction(SIGPROF, &action, nullptr);
+        const pthread_t self = pthread_self();
+        sampler = std::thread([&, self] {
+            while (!profileDone.load())
+            {
+                pthread_kill(self, SIGPROF);
+                std::this_thread::sleep_for(std::chrono::microseconds(1000));
+            }
+        });
+    }
+    struct ProfileEnd
+    {
+        bool on;
+        std::atomic<bool> &done;
+        std::thread &thread;
+        ~ProfileEnd()
+        {
+            if (!on)
+                return;
+            done = true;
+            thread.join();
+            writeProfile();
+        }
+    } profileEnd{profile, profileDone, sampler};
+
     if (argc < 2)
     {
         std::fprintf(stderr, "usage: ps2x_vu_replay <capture.bin> [reps]\n");
