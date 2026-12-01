@@ -236,6 +236,12 @@ namespace ps2host
                     s.gamepadAxes[g][GAMEPAD_AXIS_RIGHT_X] = axisValue(pad, SDL_GAMEPAD_AXIS_RIGHTX);
                     s.gamepadAxes[g][GAMEPAD_AXIS_RIGHT_Y] = axisValue(pad, SDL_GAMEPAD_AXIS_RIGHTY);
                 }
+                int windowW = 0, windowH = 0;
+                if (m_window && SDL_GetWindowSizeInPixels(m_window, &windowW, &windowH))
+                {
+                    s.windowWidth = static_cast<uint32_t>(std::max(windowW, 0));
+                    s.windowHeight = static_cast<uint32_t>(std::max(windowH, 0));
+                }
                 publishInput(s);
                 return open;
             }
@@ -323,11 +329,13 @@ namespace ps2host
                     imageBarrier(cmd, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                  VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                  VK_ACCESS_TRANSFER_WRITE_BIT);
-                    // Letterbox: largest size with the frame's aspect that fits the window.
-                    const float scale = std::min(static_cast<float>(m_extent.width) / m_frameWidth,
-                                                 static_cast<float>(m_extent.height) / m_frameHeight);
-                    const int32_t w = std::max(1, static_cast<int32_t>(m_frameWidth * scale));
-                    const int32_t h = std::max(1, static_cast<int32_t>(m_frameHeight * scale));
+                    // Letterbox: largest rectangle with the display aspect (4:3 unless a patch set
+                    // widescreen) that fits the window; the frame is stretched to it like on a TV.
+                    const float aspect = displayAspect();
+                    const float extentW = static_cast<float>(m_extent.width), extentH = static_cast<float>(m_extent.height);
+                    const float fitW = std::min(extentW, extentH * aspect);
+                    const int32_t w = std::max(1, static_cast<int32_t>(fitW + 0.5f));
+                    const int32_t h = std::max(1, static_cast<int32_t>(fitW / aspect + 0.5f));
                     const int32_t x = (static_cast<int32_t>(m_extent.width) - w) / 2;
                     const int32_t y = (static_cast<int32_t>(m_extent.height) - h) / 2;
                     VkImageBlit blit{};

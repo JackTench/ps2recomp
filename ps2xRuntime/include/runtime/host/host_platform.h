@@ -88,10 +88,20 @@ namespace ps2host
         bool gamepadConnected[kMaxGamepads] = {};
         uint32_t gamepadButtons[kMaxGamepads] = {}; // bit per GamepadButton
         float gamepadAxes[kMaxGamepads][GAMEPAD_AXIS_COUNT] = {};
+        uint32_t windowWidth = 0;  // window size in pixels (0 before the window exists)
+        uint32_t windowHeight = 0;
     };
 
     void publishInput(const InputState &state);
     InputState currentInput();
+
+    // Width / height of the window in pixels, or 0 when there is no window yet.
+    float windowAspect();
+    // Shape the presenter gives the frame: width / height of the picture on screen. The PS2
+    // drew for a 4:3 TV whatever its framebuffer size (640x448 is not 4:3), so that is the
+    // default; game patches set 16:9 and other ratios for widescreen.
+    void setDisplayAspect(float aspect);
+    float displayAspect();
 
     // Queries over the latest snapshot (any thread).
     bool WindowReady();

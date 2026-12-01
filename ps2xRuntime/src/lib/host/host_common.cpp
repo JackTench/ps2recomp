@@ -1,6 +1,7 @@
 #include "runtime/host/host_platform.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -15,6 +16,24 @@ namespace ps2host
         std::mutex g_inputLock;
         InputState g_input;
         bool g_windowReady = false;
+        std::atomic<float> g_displayAspect{4.0f / 3.0f};
+    }
+
+    float windowAspect()
+    {
+        std::lock_guard<std::mutex> guard(g_inputLock);
+        return g_input.windowHeight ? static_cast<float>(g_input.windowWidth) / static_cast<float>(g_input.windowHeight) : 0.0f;
+    }
+
+    void setDisplayAspect(float aspect)
+    {
+        if (aspect > 0.1f && aspect < 10.0f)
+            g_displayAspect.store(aspect, std::memory_order_relaxed);
+    }
+
+    float displayAspect()
+    {
+        return g_displayAspect.load(std::memory_order_relaxed);
     }
 
     void publishInput(const InputState &state)
