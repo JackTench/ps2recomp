@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstddef>
 #include <cstring>
 #include <iostream>
 #include <random>
@@ -939,8 +940,15 @@ GSVulkanBackend::PageSet GSVulkanBackend::transferReadPages() const
 const GSVulkanBackend::StateInfo &GSVulkanBackend::stateInfo(const GSDrawState &state)
 {
     StateInfo &si = m_stateInfo;
-    if (si.valid && std::memcmp(&si.key, &state, sizeof(state)) == 0)
+    if (si.valid && state.generation != 0u && state.generation == si.key.generation)
         return si;
+    // Registers rewritten with the same values: everything but the generation compares equal.
+    constexpr size_t kCompared = offsetof(GSDrawState, generation);
+    if (si.valid && std::memcmp(&si.key, &state, kCompared) == 0)
+    {
+        si.key.generation = state.generation;
+        return si;
+    }
     si.valid = true;
     std::memcpy(&si.key, &state, sizeof(state));
     const auto &ctx = state.context;
@@ -1917,12 +1925,34 @@ void GSVulkanBackend::applyMerges(Slot &slot)
     }
     const uint32_t base = slot.mergesUsed;
     auto *out = static_cast<uint32_t *>(slot.merges.mapped) + static_cast<size_t>(base) * kMergeWords;
+    constexpr size_t kBlockBytes = kPageSize / 32u;
     for (size_t page = m_mergePages._Find_first(); page < kPageCount; page = m_mergePages._Find_next(page))
     {
-        const uint32_t header[4] = {static_cast<uint32_t>(page), 0u, 0u, 0u};
+        // Only the 256-byte blocks the uploads wrote (most write a few): header word 1 lists them,
+        // the others are left unwritten in the record (slot buffers are write-only BAR memory).
+        const uint8_t *mask = m_maskMemory.data() + page * kPageSize;
+        uint32_t blocks = 0u;
+        for (uint32_t b = 0; b < 32u; ++b)
+        {
+            uint64_t any = 0;
+            const uint8_t *m = mask + b * kBlockBytes;
+            for (size_t i = 0; i < kBlockBytes; i += 8u)
+            {
+                uint64_t w;
+                std::memcpy(&w, m + i, 8u);
+                any |= w;
+            }
+            if (any != 0u)
+                blocks |= 1u << b;
+        }
+        const uint32_t header[4] = {static_cast<uint32_t>(page), blocks, 0u, 0u};
         std::memcpy(out, header, sizeof(header));
-        std::memcpy(out + 4, m_shadowBytes + page * kPageSize, kPageSize);
-        std::memcpy(out + 4 + 2048, m_maskMemory.data() + page * kPageSize, kPageSize);
+        for (uint32_t todo = blocks; todo != 0u; todo &= todo - 1u)
+        {
+            const uint32_t b = static_cast<uint32_t>(__builtin_ctz(todo));
+            std::memcpy(out + 4 + b * (kBlockBytes / 4u), m_shadowBytes + page * kPageSize + b * kBlockBytes, kBlockBytes);
+            std::memcpy(out + 4 + 2048 + b * (kBlockBytes / 4u), mask + b * kBlockBytes, kBlockBytes);
+        }
         out += kMergeWords;
     }
     const uint32_t push[5] = {base, count, 0u, 0u, 2u};

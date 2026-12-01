@@ -514,6 +514,7 @@ void GS::reset()
     if (m_thread)
         m_thread->drain();
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    ++m_stateGeneration;
     std::memset(m_ctx, 0, sizeof(m_ctx));
     m_prim = {};
     m_primRegister = {};
@@ -975,6 +976,7 @@ int GSThreadState::replay(GS &gs, const char *path, int reps)
     {
         size_t at = stateAt;
         stateIo(gs, [&](void *p, size_t n) { std::memcpy(p, file.data() + at, n); at += n; });
+        ++gs.m_stateGeneration;
         std::memcpy(gs.m_localMemoryStorage, vram, head[2]);
         gs.m_backend->Initialize(gs.m_localMemoryStorage, gs.m_localMemorySize);
 
@@ -1067,7 +1069,10 @@ namespace
         bool pending = false;
         GS *gs = nullptr;
         GSPresentationRequest request{};
-        std::vector<uint8_t> next, spare;
+        std::vector<uint8_t> next;
+        // Buffers not in use: one is filled, one waits and one is converted at most, so after the
+        // first frames snapshots never allocate (a fresh 4 MiB buffer costs a page fault per page).
+        std::vector<std::vector<uint8_t>> spare;
 
         static PresentWorker *get()
         {
@@ -1085,7 +1090,17 @@ namespace
         std::vector<uint8_t> takeBuffer()
         {
             std::lock_guard<std::mutex> lock(mutex);
-            return std::move(spare);
+            if (spare.empty())
+                return {};
+            std::vector<uint8_t> buffer = std::move(spare.back());
+            spare.pop_back();
+            return buffer;
+        }
+
+        void giveBack(std::vector<uint8_t> &&buffer)
+        {
+            if (!buffer.empty())
+                spare.push_back(std::move(buffer));
         }
 
         void post(GS &owner, const GSPresentationRequest &r, std::vector<uint8_t> &&vram)
@@ -1096,8 +1111,7 @@ namespace
                 request = r;
                 gs = &owner;
                 pending = true;
-                if (spare.empty())
-                    spare.swap(vram); // the replaced snapshot's buffer, if one was waiting
+                giveBack(std::move(vram)); // the replaced snapshot's buffer, if one was waiting
             }
             cv.notify_one();
         }
@@ -1106,8 +1120,8 @@ namespace
     };
 }
 
+void GSThreadState::present(GS &gs, const GSPresentationRequest &request)
 {
-    PresentationFrame frame{};
     if (PresentWorker *worker = PresentWorker::get())
     {
         std::lock_guard<std::mutex> backendLock(gs.m_backendLifetimeMutex);
@@ -1121,6 +1135,7 @@ namespace
             return;
         }
     }
+    PresentationFrame frame{};
     {
         std::lock_guard<std::mutex> backendLock(gs.m_backendLifetimeMutex);
         if (gs.m_backend)
@@ -1130,10 +1145,9 @@ namespace
             frame = gs.m_backend->Present(request);
         }
     }
-
     publish(gs, std::move(frame));
 }
-    const bool hasFrame = static_cast<bool>(frame);
+
 void PresentWorker::run()
 {
     ThreadNaming::SetCurrentThreadName("GSPresent");
@@ -1154,13 +1168,14 @@ void PresentWorker::run()
         converter.Initialize(work.data(), static_cast<uint32_t>(work.size()));
         GSThreadState::publish(*owner, converter.PresentFromLocalMemory(r));
         std::lock_guard<std::mutex> lock(mutex);
-        if (spare.empty())
-            spare.swap(work);
+        giveBack(std::move(work));
+        work = {};
     }
 }
 
 void GSThreadState::publish(GS &gs, PresentationFrame &&frame)
 {
+    const bool hasFrame = static_cast<bool>(frame);
     const uint32_t displayFbp = frame.displayFbp;
     const uint32_t sourceFbp = frame.sourceFbp;
     const uint32_t width = frame.width;
@@ -1886,6 +1901,10 @@ void GS::writeRegister(uint8_t regAddr, uint64_t value)
 
 void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
 {
+    // Vertex data (RGBAQ, ST, UV, XYZF2, XYZ2, FOG, XYZF3, XYZ3) leaves the draw state alone.
+    if (regAddr < 0x01u || regAddr > 0x0Du || regAddr == 0x06u || regAddr == 0x07u || regAddr == 0x08u || regAddr == 0x09u ||
+        regAddr == 0x0Bu)
+        ++m_stateGeneration;
     const bool interestingReg =
         regAddr == GS_REG_PRIM ||
         regAddr == GS_REG_RGBAQ ||
@@ -2398,7 +2417,7 @@ void GS::vertexKick(bool drawing)
 
     if (drawing && m_backend)
     {
-        GSPrimitiveBatch batch = buildDrawBatch(needed);
+        const GSPrimitiveBatch &batch = drawBatch(needed);
         updatePreferredDisplaySourceForDraw(batch);
         m_backend->Submit(batch);
         recordDrawDebugEventUnlocked(needed);
@@ -2517,12 +2536,15 @@ void GS::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_
         m_backend->WriteVram(psm, base, bw, x, y, value);
 }
 
-GSPrimitiveBatch GS::buildDrawBatch(int vertexCount) const
+const GSPrimitiveBatch &GS::drawBatch(int vertexCount)
 {
-    GSPrimitiveBatch batch{};
+    GSPrimitiveBatch &batch = m_drawBatch;
     batch.vertexCount = static_cast<uint8_t>(std::min(vertexCount, 3));
     for (int i = 0; i < batch.vertexCount; ++i)
         batch.vertices[static_cast<size_t>(i)] = m_vtxQueue[i];
+    if (batch.state.generation == m_stateGeneration)
+        return batch;
+    batch.state.generation = m_stateGeneration;
     batch.state.context = m_ctx[m_prim.ctxt ? 1 : 0];
     batch.state.prim = m_prim;
     batch.state.texa = m_texa;

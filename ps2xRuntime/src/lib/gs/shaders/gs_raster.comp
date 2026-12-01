@@ -79,8 +79,8 @@ layout(std430, set = 0, binding = 12) readonly buffer ClutLoads { uvec4 clutLoad
 // The entries each CLUT load read (256 words per load, CLUT pass phase 0).
 layout(std430, set = 0, binding = 13) buffer ClutLoadData { uint clutLoadData[]; };
 // Uploads merged into pages the GPU owns (GSVulkanBackend::applyMerges), kMergeWords each: the
-// page, 3 unused words, its 2048 words as the upload left them in the shadow, and the mask of the
-// bits the upload wrote.
+// page, a bit per 64-word block the uploads wrote, 2 unused words, the page's 2048 words as the
+// uploads left them in the shadow, and the mask of the bits they wrote (both only in listed blocks).
 layout(std430, set = 0, binding = 14) readonly buffer Merges { uint merges[]; };
 const uint kMergeWords = 4u + 2u * 2048u;
 const uint kClutCurrent = 0xFFFFFFFEu;
@@ -869,8 +869,11 @@ void main()
         // Upload merge, one workgroup per page: vram = (vram & ~mask) | (data & mask).
         const uint base = (uint(pc.dbgX) + gl_WorkGroupID.x) * kMergeWords;
         const uint page = merges[base];
+        const uint blocks = merges[base + 1u]; // 64-word blocks present in the record
         for (uint i = t; i < 2048u; i += 256u)
         {
+            if (((blocks >> (i >> 6u)) & 1u) == 0u)
+                continue;
             const uint mask = merges[base + 4u + 2048u + i];
             if (mask != 0u)
             {

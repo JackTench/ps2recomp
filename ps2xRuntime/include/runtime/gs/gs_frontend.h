@@ -185,7 +185,9 @@ private:
 
     void processImageData(const uint8_t *data, uint32_t sizeBytes);
     bool tryProcessNativeImageUploadPacket(const uint8_t *data, uint32_t sizeBytes);
-    GSPrimitiveBatch buildDrawBatch(int vertexCount) const;
+    // The batch for the primitive just kicked: m_drawBatch, its state rebuilt only when
+    // m_stateGeneration moved on.
+    const GSPrimitiveBatch &drawBatch(int vertexCount);
     void updatePreferredDisplaySourceForDraw(const GSPrimitiveBatch &batch);
     GSPresentationRequest buildPresentationRequestUnlocked() const;
 
@@ -225,6 +227,9 @@ private:
     GSTrxReg m_trxreg{};
     uint32_t m_trxdir = 3;
 
+
+    uint64_t m_stateGeneration = 1; // bumped by every register write that is not vertex data
+    GSPrimitiveBatch m_drawBatch{};
 
     static constexpr int kMaxVerts = 6;
     GSVertex m_vtxQueue[kMaxVerts];

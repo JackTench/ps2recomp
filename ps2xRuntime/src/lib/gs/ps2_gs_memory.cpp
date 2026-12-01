@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 
 #include "runtime/gs/ps2_gs_memory.h"
@@ -414,21 +415,52 @@ namespace GSMem
 
     namespace
     {
-        // srcBytes 0 = nibbles (low first).
+        // srcBytes 0 = nibbles (low first). PixelStorageTraits<psm>::Write per pixel, with what is
+        // constant along a row inside one page (page, row of the page table) taken once per page.
         template <PixelStorageMode psm, const auto &table, u32 srcBytes>
         void WriteImageRow(u8 *vram, u32 bp, u32 bw, u32 x, u32 y, const u8 *src, u32 srcNibble, u32 count)
         {
-            for (u32 i = 0; i < count; ++i)
+            using Traits = PixelStorageTraits<psm>;
+            using PackedT = typename Traits::PackedT;
+            constexpr auto extent = Traits::PageExtent();
+            constexpr u32 bitWidth = static_cast<u32>(UnpackedBitWidth(psm));
+            constexpr u32 bitOffset = static_cast<u32>(Traits::BitOffset());
+            const auto &rows = table[bp % Traits::BlocksPerPage()];
+            const auto &row = rows[y % extent.y];
+            for (u32 i = 0; i < count;)
             {
-                u32 value = 0;
-                if constexpr (srcBytes == 0u)
+                const u32 xx = x + i;
+                const u32 pageBase = static_cast<u32>(Traits::PageId(bp, bw, xx, y) * Traits::PixelsPerPage());
+                const u32 column = xx % extent.x;
+                const u32 run = std::min<u32>(count - i, static_cast<u32>(extent.x) - column);
+                for (u32 k = 0; k < run; ++k, ++i)
                 {
-                    const u32 n = srcNibble + i;
-                    value = (src[n >> 1] >> ((n & 1u) * 4u)) & 0x0Fu;
+                    u32 value = 0;
+                    if constexpr (srcBytes == 0u)
+                    {
+                        const u32 n = srcNibble + i;
+                        value = (src[n >> 1] >> ((n & 1u) * 4u)) & 0x0Fu;
+                    }
+                    else
+                        std::memcpy(&value, src + i * srcBytes, srcBytes);
+                    const u32 bits = (pageBase + row[column + k]) * bitWidth + bitOffset;
+                    u8 *ptr = &vram[(bits / 8u) & (MEMORY_SIZE - sizeof(PackedT))];
+                    PackedT stored = static_cast<PackedT>(value);
+                    if constexpr (psm == C24 || psm == Z24)
+                    {
+                        PackedT old;
+                        std::memcpy(&old, ptr, sizeof(PackedT));
+                        stored = (old & 0xFF000000u) | (stored & 0x00FFFFFFu);
+                    }
+                    else if constexpr (psm == P4 || psm == P4HL || psm == P4HH)
+                    {
+                        const u32 shift = bits % 8u;
+                        PackedT old;
+                        std::memcpy(&old, ptr, sizeof(PackedT));
+                        stored = static_cast<PackedT>((old & ~(0x0Fu << shift)) | ((value & 0x0Fu) << shift));
+                    }
+                    std::memcpy(ptr, &stored, sizeof(PackedT));
                 }
-                else
-                    std::memcpy(&value, src + i * srcBytes, srcBytes);
-                PixelStorageTraits<psm>::Write(table, vram, bp, bw, x + i, y, value);
             }
         }
     }

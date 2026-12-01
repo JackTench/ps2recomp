@@ -247,6 +247,9 @@ struct GSDrawState
     uint16_t textureWidth = 1;
     uint16_t textureHeight = 1;
     bool linearFilter = false;
+    // Changes whenever a register write may have changed anything above (0: unknown). Backends can
+    // keep what they derive from the state while it stays the same.
+    uint64_t generation = 0;
 };
 
 struct GSPrimitiveBatch
