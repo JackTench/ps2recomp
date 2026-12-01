@@ -19,6 +19,7 @@
 #include <thread>
 #include "ThreadNaming.h"
 #include <sstream>
+#include <vector>
 
 namespace
 {
@@ -184,9 +185,9 @@ struct GSThreadState
     static void applyEeVisibleRegister(GS &gs, uint8_t reg, uint64_t value);
     // Runs the backend's presentation for `request` and stores the frame for the presenter.
     static void present(GS &gs, const GSPresentationRequest &request);
-    // GS::vsync with display registers captured by the caller (gsVsyncWithRegisters).
     // Stores a converted frame for the presenter.
     static void publish(GS &gs, PresentationFrame &&frame);
+    // GS::vsync with display registers captured by the caller (gsVsyncWithRegisters).
     static void vsyncWith(GS &gs, const uint64_t regs[8])
     {
         if (gs.m_thread)
@@ -242,7 +243,6 @@ struct GSThreadState
         waitFor([&] { return tail.load(std::memory_order_acquire) >= target; });
     }
 
-    void execute(const Header &h, const uint8_t *payload)
     // PS2X_GS_CAPTURE=<file>,<first vblank>,<vblanks>: writes the commands this worker runs from the
     // first vblank on, after local memory and the frontend registers, for ps2x_gs_replay. Vblanks
     // count Vsync records (one per EE vblank).
@@ -339,10 +339,11 @@ struct GSThreadState
     // Runs a capture (see PS2X_GS_CAPTURE) through `gs` on this thread: definition below.
     static int replay(GS &gs, const char *path, int reps);
 
+    void execute(const Header &h, const uint8_t *payload)
     {
-        switch (static_cast<Cmd>(h.cmd))
         if (capture.active && static_cast<Cmd>(h.cmd) != Cmd::Vsync)
             captureRecord(h, payload);
+        switch (static_cast<Cmd>(h.cmd))
         {
         case Cmd::Gif:
             gs.processGIFPacket(payload, h.payloadBytes);
@@ -939,7 +940,6 @@ void GS::latchHostPresentationFrame()
     GSThreadState::present(*this, request);
 }
 
-void GSThreadState::present(GS &gs, const GSPresentationRequest &request)
 int GSThreadState::replay(GS &gs, const char *path, int reps)
 {
     std::FILE *f = std::fopen(path, "rb");
