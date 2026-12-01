@@ -172,7 +172,8 @@ struct GSThreadState
     alignas(64) std::atomic<uint64_t> head{0}; // bytes published by the producer
     alignas(64) std::atomic<uint64_t> tail{0}; // bytes whose commands have finished running
     alignas(64) std::atomic<bool> workerSleeping{false};
-    std::atomic<int> waiters{0}; // producers waiting for space, and drain() callers
+    // Smallest tail a sleeping producer or drain() caller waits for (~0: nobody sleeps).
+    alignas(64) std::atomic<uint64_t> wakeTail{~0ull};
     std::atomic<bool> stop{false};
     std::atomic<bool> latchRequested{false};
     std::mutex sleepMutex;
@@ -208,31 +209,42 @@ struct GSThreadState
         }
     }
 
-    void wakeWaiters()
+    // Called by the worker after retiring records up to `retired`: wakes the sleepers once the
+    // tail they wait for is reached (not after every record).
+    void wakeWaiters(uint64_t retired)
     {
-        if (waiters.load(std::memory_order_seq_cst) != 0)
+        if (retired >= wakeTail.load(std::memory_order_seq_cst))
         {
             std::lock_guard<std::mutex> lock(sleepMutex);
+            wakeTail.store(~0ull, std::memory_order_seq_cst);
             waiterCv.notify_all();
         }
     }
 
-    // Blocks until `done` holds; the worker wakes waiters each time it retires a record.
-    template <typename Done>
-    void waitFor(Done done)
+    // Blocks until the worker has retired everything before `target`: spins briefly, then sleeps
+    // until the tail reaches `sleepTarget` (>= target; a producer waiting for ring space sleeps
+    // until a good part of the ring is free instead of refilling it one record at a time).
+    void waitForTail(uint64_t target, uint64_t sleepTarget)
     {
         for (int i = 0; i < kSpins; ++i)
         {
-            if (done())
+            if (tail.load(std::memory_order_acquire) >= target)
                 return;
             cpuRelax();
         }
-        waiters.fetch_add(1, std::memory_order_seq_cst);
+        std::unique_lock<std::mutex> lock(sleepMutex);
+        for (;;)
         {
-            std::unique_lock<std::mutex> lock(sleepMutex);
-            waiterCv.wait(lock, done);
+            // Publish what we need before the final check (pairs with the worker's tail store
+            // and wakeTail load, both seq_cst).
+            uint64_t cur = wakeTail.load(std::memory_order_seq_cst);
+            while (sleepTarget < cur && !wakeTail.compare_exchange_weak(cur, sleepTarget, std::memory_order_seq_cst))
+            {
+            }
+            if (tail.load(std::memory_order_seq_cst) >= sleepTarget)
+                return;
+            waiterCv.wait(lock);
         }
-        waiters.fetch_sub(1, std::memory_order_seq_cst);
     }
 
     void drain()
@@ -240,7 +252,7 @@ struct GSThreadState
         if (t_onGsWorker)
             return;
         const uint64_t target = head.load(std::memory_order_acquire);
-        waitFor([&] { return tail.load(std::memory_order_acquire) >= target; });
+        waitForTail(target, target);
     }
 
     // PS2X_GS_CAPTURE=<file>,<first vblank>,<vblanks>: writes the commands this worker runs from the
@@ -426,7 +438,9 @@ struct GSThreadState
         size_t pos = static_cast<size_t>(at % kRingBytes);
         const size_t room = kRingBytes - pos;
         const size_t need = record + (record > room ? room : 0u);
-        waitFor([&] { return kRingBytes - (at - tail.load(std::memory_order_acquire)) >= need; });
+        // Room for `need` bytes once the tail reaches at + need - kRingBytes.
+        const uint64_t needTail = at + need > kRingBytes ? at + need - kRingBytes : 0u;
+        waitForTail(needTail, std::min<uint64_t>(at, needTail + kRingBytes / 4u));
         if (record > room)
         {
             Header wrap{};
@@ -486,7 +500,7 @@ struct GSThreadState
                 record = recordBytes(h.payloadBytes);
             }
             tail.store(at + record, std::memory_order_seq_cst);
-            wakeWaiters();
+            wakeWaiters(at + record);
         }
     }
 };
