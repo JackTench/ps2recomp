@@ -85,7 +85,23 @@ layout(std430, set = 0, binding = 14) readonly buffer Merges { uint merges[]; };
 const uint kMergeWords = 4u + 2u * 2048u;
 const uint kClutCurrent = 0xFFFFFFFEu;
 // The CLUT pass reuses the first three as loadBase, loadCount, snapshotBase; phase: CLUT pass phase.
-layout(push_constant) uniform Push { int dbgX; int dbgY; uint tileBase; uint versionBase; uint phase; } pc;
+// scale: internal resolution scale (GSVulkanBackend::m_scale).
+layout(push_constant) uniform Push { int dbgX; int dbgY; uint tileBase; uint versionBase; uint phase; uint scale; } pc;
+
+// Upscaling: local memory (with its version area) exists once per sample layer, scale x scale of
+// them (gl_WorkGroupID.y). Layer (i, j) samples every pixel at (x + 0.5 + i / scale,
+// y + 0.5 + j / scale), so together the layers hold the picture at scale times the resolution, and
+// layer 0 is exactly the 1x picture (the host's shadow, CPU work and readbacks only see layer 0).
+// The snapshot buffer has one 4 MiB copy per layer.
+// kScaled (specialization constant 0, set when scale > 1): without it the layer code compiles away
+// and the 1x pipeline is the plain one.
+layout(constant_id = 0) const uint kScaled = 0u;
+const uint kLayerWords = (8u << 20) >> 2u;
+const uint kSnapshotLayerWords = (4u << 20) >> 2u;
+uint g_layer = 0u;      // the layer this invocation draws
+uint g_layerBase = 0u;  // g_layer * kLayerWords
+uint g_texLayer = 0u;   // the layer a texel read goes to
+float g_sampleX = 0.5, g_sampleY = 0.5; // sample position within the pixel
 uint g_epoch = 0u;
 bool g_versioned = false;
 bool g_dbg = false;
@@ -100,7 +116,10 @@ void dbgRecord(uvec4 r)
 
 // State.flags
 const uint F_TME = 1u, F_FST = 2u, F_IIP = 4u, F_FGE = 8u, F_ABE = 16u, F_PABE = 32u, F_LINEAR = 64u,
-           F_ZMASK = 128u, F_FBA = 256u, F_SNAPSHOT = 512u;
+           F_ZMASK = 128u, F_FBA = 256u, F_SNAPSHOT = 512u,
+           // the texture was drawn upscaled (GSVulkanBackend::m_hiresPages): layers other than 0
+           // sample it on the upscaled grid (prepareAxisHires)
+           F_HIRES = 1024u;
 
 // GS pixel storage modes
 const uint PSM_CT32 = 0u, PSM_CT24 = 1u, PSM_CT16 = 2u, PSM_CT16S = 10u, PSM_T8 = 19u, PSM_T4 = 20u,
@@ -204,10 +223,11 @@ uint versionBaseWord(uint page)
 uint texelWord(uint addr, bool fromSnapshot)
 {
     if (fromSnapshot)
-        return snapshot[addr >> 2u];
+        return snapshot[g_texLayer * kSnapshotLayerWords + (addr >> 2u)];
+    const uint layerBase = g_texLayer * kLayerWords;
     if (g_versioned)
-        return vram[versionBaseWord(addr >> 13u) + ((addr & 8191u) >> 2u)];
-    return vram[addr >> 2u];
+        return vram[layerBase + versionBaseWord(addr >> 13u) + ((addr & 8191u) >> 2u)];
+    return vram[layerBase + (addr >> 2u)];
 }
 
 uint readPacked(Format f, uint bits, bool fromSnapshot)
@@ -374,6 +394,7 @@ struct Axis
 {
     int c0, c1;
     float frac;
+    uint l0, l1; // sample layer index along this axis of each tap (hi-res reads), else 0
 };
 
 Axis prepareAxis(float coordinate, int size, uint mode, uint regionMin, uint regionMax, bool linear)
@@ -381,6 +402,8 @@ Axis prepareAxis(float coordinate, int size, uint mode, uint regionMin, uint reg
     Axis axis;
     axis.c1 = 0;
     axis.frac = 0.0;
+    axis.l0 = 0u;
+    axis.l1 = 0u;
     if (!linear)
     {
         axis.c0 = wrapCoordinate(int(coordinate), size, mode, regionMin, regionMax);
@@ -391,6 +414,39 @@ Axis prepareAxis(float coordinate, int size, uint mode, uint regionMin, uint reg
     axis.frac = centred - float(c0);
     axis.c0 = wrapCoordinate(c0, size, mode, regionMin, regionMax);
     axis.c1 = wrapCoordinate(c0 + 1, size, mode, regionMin, regionMax);
+    return axis;
+}
+
+// A texel of a texture that was drawn upscaled (F_HIRES, layers other than 0): texel k of the
+// scale-times grid is texel k / scale of layer k % scale (whose sample sits at k / scale + 0.5 +
+// (k % scale) / scale), so point and bilinear sampling read the upscaled picture rather than its
+// 1x copy. Not exact (layer 0 never comes here).
+void hiresTap(int k, int size, uint mode, uint regionMin, uint regionMax, out int c, out uint l)
+{
+    const int s = int(pc.scale);
+    const int texel = k >= 0 ? k / s : -((-k + s - 1) / s);
+    l = uint(k - texel * s);
+    c = wrapCoordinate(texel, size, mode, regionMin, regionMax);
+    if (c != texel && (mode & 3u) != 0u && (mode & 3u) != 3u)
+        l = texel < c ? 0u : uint(s - 1); // clamped: the edge sample of the edge texel
+}
+
+Axis prepareAxisHires(float coordinate, int size, uint mode, uint regionMin, uint regionMax, bool linear)
+{
+    Axis axis;
+    axis.frac = 0.0;
+    axis.c1 = 0;
+    axis.l1 = 0u;
+    precise float h = (coordinate - 0.5) * float(pc.scale);
+    if (!linear)
+    {
+        hiresTap(int(floor(h + 0.5)), size, mode, regionMin, regionMax, axis.c0, axis.l0);
+        return axis;
+    }
+    const int k0 = int(floor(h));
+    axis.frac = h - float(k0);
+    hiresTap(k0, size, mode, regionMin, regionMax, axis.c0, axis.l0);
+    hiresTap(k0 + 1, size, mode, regionMin, regionMax, axis.c1, axis.l1);
     return axis;
 }
 
@@ -414,7 +470,7 @@ uint lerpChannel(uint c00, uint c10, uint c01, uint c11, float fx, float fy)
 
 // The (bilinear) taps in a loop the compiler keeps rolled: each tap's fetch (format, version and
 // CLUT/TEXA conversion) inlined four times was most of the kernel's code.
-uint sampleAxes(State st, Axis u, Axis v)
+uint sampleAxes(State st, Axis u, Axis v, bool hires)
 {
     const uint block = st.tbp0;
     const bool snap = (st.flags & F_SNAPSHOT) != 0u;
@@ -425,6 +481,7 @@ uint sampleAxes(State st, Axis u, Axis v)
     {
         const uint tx = uint((k & 1u) != 0u ? u.c1 : u.c0);
         const uint ty = uint((k & 2u) != 0u ? v.c1 : v.c0);
+        g_texLayer = hires ? ((k & 2u) != 0u ? v.l1 : v.l0) * pc.scale + ((k & 1u) != 0u ? u.l1 : u.l0) : g_layer;
         raw[k] = readTexel(st.tpsm, block, st.tbw, tx, ty, snap);
         c[k] = convertTexel(st, raw[k]);
     }
@@ -484,7 +541,7 @@ uint readTarget(uint psm, uint block, uint bw, uint x, uint y, out uint addr)
 {
     const Format f = formatOf(psm);
     addr = byteAddress(f, pixelBits(f, block, bw, x, y));
-    const uint word = vram[addr >> 2u];
+    const uint word = vram[g_layerBase + (addr >> 2u)];
     if (f.packedBytes == 2u)
         return (word >> ((addr & 2u) * 8u)) & 0xFFFFu;
     if (psm == PSM_CT24 || psm == PSM_Z24)
@@ -494,7 +551,7 @@ uint readTarget(uint psm, uint block, uint bw, uint x, uint y, out uint addr)
 
 void writeTarget(uint psm, uint addr, uint value)
 {
-    const uint index = addr >> 2u;
+    const uint index = g_layerBase + (addr >> 2u);
     switch (psm)
     {
     case PSM_CT24:
@@ -713,16 +770,52 @@ struct Fragment
     float texU, texV; // texel coordinates, before wrapping (prepareAxis)
 };
 
+// Whether sample (px, py) is inside edge (xa, ya) -> (xb, yb) of a triangle of this winding, by the
+// edge function e = a * px + b * py + c (inside positive): a sample on the edge belongs to the
+// triangle when the edge is a left or top one, so two triangles sharing it never both draw it. The
+// endpoints are put in a fixed order first, so both triangles evaluate the same float operations
+// and get the same value with opposite signs: no sample of a shared edge is lost to rounding.
+bool edgeCovers(float xa, float ya, float xb, float yb, float px, float py, float winding)
+{
+    float sign = winding;
+    if (ya > yb || (ya == yb && xa > xb))
+    {
+        const float tx = xa, ty = ya;
+        xa = xb; ya = yb;
+        xb = tx; yb = ty;
+        sign = -sign;
+    }
+    precise float e = (ya - yb) * (px - xb) + (xb - xa) * (py - yb);
+    e = e * sign;
+    const float a = (ya - yb) * sign, b = (xb - xa) * sign;
+    return e > 0.0 || (e == 0.0 && (a > 0.0 || (a == 0.0 && b > 0.0)));
+}
+
 bool triangleFragment(Prim p, State st, int x, int y, out Fragment f)
 {
-    precise float px = float(x) + 0.5;
-    precise float py = float(y) + 0.5;
-    precise float w0 = (((p.fy1 - p.fy2) * (px - p.fx2) + (p.fx2 - p.fx1) * (py - p.fy2)) * p.winding) * p.invAbsDenom;
-    precise float w1 = (((p.fy2 - p.fy0) * (px - p.fx2) + (p.fx0 - p.fx2) * (py - p.fy2)) * p.winding) * p.invAbsDenom;
+    precise float px = float(x) + g_sampleX;
+    precise float py = float(y) + g_sampleY;
+    precise float e0 = ((p.fy1 - p.fy2) * (px - p.fx2) + (p.fx2 - p.fx1) * (py - p.fy2)) * p.winding;
+    precise float e1 = ((p.fy2 - p.fy0) * (px - p.fx2) + (p.fx0 - p.fx2) * (py - p.fy2)) * p.winding;
+    precise float w0 = e0 * p.invAbsDenom;
+    precise float w1 = e1 * p.invAbsDenom;
     precise float w2 = 1.0 - w0 - w1;
-    const float kEdgeEpsilon = 1.0e-4;
-    if (w0 < -kEdgeEpsilon || w1 < -kEdgeEpsilon || w2 < -kEdgeEpsilon)
-        return false;
+    if (kScaled == 0u || g_layer == 0u)
+    {
+        // GSCpuBackend's test: inclusive, with a tolerance.
+        const float kEdgeEpsilon = 1.0e-4;
+        if (w0 < -kEdgeEpsilon || w1 < -kEdgeEpsilon || w2 < -kEdgeEpsilon)
+            return false;
+    }
+    else
+    {
+        // Upscaled samples fall on edges at whole and half pixels (vertices are in 1/16 pixel), where
+        // the inclusive test lets both triangles of a shared edge draw: doubled additive strips in
+        // LCS's full-screen effects. A top-left rule gives each such sample to one triangle.
+        if (!edgeCovers(p.fx1, p.fy1, p.fx2, p.fy2, px, py, p.winding) || !edgeCovers(p.fx2, p.fy2, p.fx0, p.fy0, px, py, p.winding) ||
+            !edgeCovers(p.fx0, p.fy0, p.fx1, p.fy1, px, py, p.winding))
+            return false;
+    }
     dbgRecord(uvec4(1u, floatBitsToUint(w0), floatBitsToUint(w1), floatBitsToUint(w2)));
 
     precise double zd = p.z0 * double(w0) + p.z1 * double(w1) + p.z2 * double(w2);
@@ -791,9 +884,9 @@ void spriteFragment(Prim p, State st, int x, int y, out Fragment f)
     f.textured = (st.flags & F_TME) != 0u;
     if (f.textured)
     {
-        precise float tx = divf(float(x - p.ux0) + 0.5, p.spriteW);
+        precise float tx = divf(float(x - p.ux0) + g_sampleX, p.spriteW);
         precise float texUf = p.su0 + (p.su1 - p.su0) * tx;
-        precise float ty = divf(float(y - p.uy0) + 0.5, p.spriteH);
+        precise float ty = divf(float(y - p.uy0) + g_sampleY, p.spriteH);
         precise float texVf = p.sv0 + (p.sv1 - p.sv0) * ty;
         f.texU = spriteAxisCoordinate(st, texUf, int(st.texW));
         f.texV = spriteAxisCoordinate(st, texVf, int(st.texH));
@@ -877,7 +970,7 @@ void main()
             const uint mask = merges[base + 4u + 2048u + i];
             if (mask != 0u)
             {
-                const uint at = page * 2048u + i;
+                const uint at = (kScaled != 0u ? gl_WorkGroupID.y : 0u) * kLayerWords + page * 2048u + i; // every layer
                 vram[at] = (vram[at] & ~mask) | (merges[base + 4u + i] & mask);
             }
         }
@@ -923,10 +1016,18 @@ void main()
     const uvec4 tile = tiles[pc.tileBase + gl_WorkGroupID.x];
     const int x = int(tile.x & 0xFFFFu) + int(gl_LocalInvocationID.x);
     const int y = int(tile.x >> 16u) + int(gl_LocalInvocationID.y);
+    g_layer = kScaled != 0u ? gl_WorkGroupID.y : 0u;
+    g_layerBase = g_layer * kLayerWords;
+    if (g_layer != 0u)
+    {
+        // (i / 3 is not exact in binary; the offsets only need to be consistent. Layer 0 keeps 0.5.)
+        g_sampleX = 0.5 + float(g_layer % pc.scale) / float(pc.scale);
+        g_sampleY = 0.5 + float(g_layer / pc.scale) / float(pc.scale);
+    }
     for (uint i = 0u; i < tile.z; ++i)
     {
         const Prim p = prims[tilePrims[tile.y + i]];
-        g_dbg = pc.dbgX == x && pc.dbgY == y && !(x < p.minX || x > p.maxX || y < p.minY || y > p.maxY);
+        g_dbg = g_layer == 0u && pc.dbgX == x && pc.dbgY == y && !(x < p.minX || x > p.maxX || y < p.minY || y > p.maxY);
         dbgRecord(uvec4(0u, tilePrims[tile.y + i], p.kind, p.state));
         if (x < p.minX || x > p.maxX || y < p.minY || y > p.maxY)
             continue;
@@ -951,9 +1052,19 @@ void main()
         if (f.textured)
         {
             const bool linear = (st.flags & F_LINEAR) != 0u;
-            const Axis u = prepareAxis(f.texU, int(st.texW), st.wrapU, st.minU, st.maxU, linear);
-            const Axis v = prepareAxis(f.texV, int(st.texH), st.wrapV, st.minV, st.maxV, linear);
-            const uint texel = sampleAxes(st, u, v);
+            const bool hires = kScaled != 0u && g_layer != 0u && (st.flags & F_HIRES) != 0u;
+            Axis u, v;
+            if (hires)
+            {
+                u = prepareAxisHires(f.texU, int(st.texW), st.wrapU, st.minU, st.maxU, linear);
+                v = prepareAxisHires(f.texV, int(st.texH), st.wrapV, st.minV, st.maxV, linear);
+            }
+            else
+            {
+                u = prepareAxis(f.texU, int(st.texW), st.wrapU, st.minU, st.maxU, linear);
+                v = prepareAxis(f.texV, int(st.texH), st.wrapV, st.minV, st.maxV, linear);
+            }
+            const uint texel = sampleAxes(st, u, v, hires);
             dbgRecord(uvec4(2u, floatBitsToUint(f.texU), floatBitsToUint(f.texV), uint(u.c0) | (uint(u.c1) << 16u)));
             dbgRecord(uvec4(3u, floatBitsToUint(u.frac), uint(v.c0) | (uint(v.c1) << 16u), floatBitsToUint(v.frac)));
             dbgRecord(uvec4(4u, f.c.r | (f.c.g << 8u) | (f.c.b << 16u) | (f.c.a << 24u), texel, 0u));

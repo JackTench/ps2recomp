@@ -12,6 +12,13 @@
 //
 // PS2X_GS=vulkan selects it. PS2X_GS_VERIFY=1 also runs a reference GSCpuBackend and compares the
 // memory each GPU batch wrote with it, reporting the first differences.
+//
+// Upscaling (SetScale, PS2X_GS_SCALE=<1-4>): the GPU keeps scale x scale copies ("layers") of local
+// memory and draws every primitive into each, layer (i, j) sampling pixels at a sub-pixel offset of
+// (i, j) / scale. Layer 0 samples pixel centres, so it is exactly the 1x picture: the shadow,
+// coherence, CPU work, readbacks and verification all deal with layer 0 only. Uploads and merges
+// go to every layer; textures drawn upscaled (m_hiresPages) are sampled on the upscaled grid in the
+// other layers. Presentation interleaves the layers into a picture scale times larger.
 
 #include "runtime/gs/gs_backend.h"
 #include "runtime/gs/gs_cpu_backend.h"
@@ -33,6 +40,10 @@ public:
     GSVulkanBackend();
     ~GSVulkanBackend() override;
 
+    // Internal resolution scale, 1 (native) to 4; call before Create. PS2X_GS_SCALE overrides it.
+    void SetScale(uint32_t scale);
+    uint32_t Scale() const { return m_scale; }
+
     // Creates the Vulkan device and resources. False (with a reason) if the GPU cannot run it.
     bool Create(std::string &error);
 
@@ -49,8 +60,14 @@ public:
     void Sync(GSSyncReason reason) override;
     PresentationFrame Present(const GSPresentationRequest &request) override;
     // Present without the display conversion: brings every page to the CPU (as Present) and copies
-    // local memory into `out`, for GSCpuBackend::PresentFromLocalMemory on another thread.
-    void SnapshotForPresent(std::vector<uint8_t> &out);
+    // local memory into `out`, for GSCpuBackend::PresentFromLocalMemory on another thread. With a
+    // scale above 1, `out` holds Scale()^2 copies of local memory, one per layer (layer 0 first; the
+    // others only where `request` can be displayed from): converting each and interleaving them
+    // (InterleaveLayers) gives the upscaled picture.
+    void SnapshotForPresent(std::vector<uint8_t> &out, const GSPresentationRequest &request);
+    // Pixel (x, y) of layer (i, j) becomes pixel (x * scale + i, y * scale + j). False when the
+    // layers' frames differ in size (then `frames[0]` is left as it is).
+    static bool InterleaveLayers(std::vector<PresentationFrame> &frames, uint32_t scale, PresentationFrame &out);
     // Prints the statistics line (and PS2X_GS_GPUTIME's GPU time) now and starts counting afresh.
     void ReportStats();
 
@@ -124,6 +141,7 @@ private:
         PageSet frame, depth, texture;
         bool depthUsed = false;
         Rect target{};
+        Rect drawn{}; // target without the bounds' slack: the pixels that can be drawn (upscaling)
         Rect texels[4]{};
         int texelRects = 0;
     };
@@ -238,7 +256,12 @@ private:
     void cpuAccess(const PageSet &read, const PageSet &write, Access who = Access::Other, const PageSet &merged = PageSet{});
     void markCpuWrite(const PageSet &write);
     void download(const PageSet &pages);
-    void recordPageCopies(VkCommandBuffer cmd, VkBuffer source, VkBuffer destination, const PageSet &pages);
+    // Copies of `pages` (same offsets), repeated for `layers` layers `sourceStride`/`destinationStride` apart.
+    void recordPageCopies(VkCommandBuffer cmd, VkBuffer source, VkBuffer destination, const PageSet &pages, uint32_t layers = 1u,
+                          VkDeviceSize sourceStride = 0, VkDeviceSize destinationStride = 0);
+    // Repeats copies into m_vram (and from it, when `source`) for layers 1 and up.
+    void replicateToLayers(std::vector<VkBufferCopy> &regions, bool source) const;
+    bool createHostCachedBuffer(Buffer &buffer, VkDeviceSize size, std::string &error);
     void submitAndWait(VkCommandBuffer cmd);
 
     void verifyBatch(const PageSet &written);
@@ -249,6 +272,8 @@ private:
     static PageSet pagesForRect(uint32_t psm, uint32_t block, uint32_t bw, int x0, int y0, int x1, int y1);
     // Adds the blocks of a rectangle; false when the layout is not modelled (callers then assume overlap).
     static bool addBlocksForRect(BlockSet &blocks, uint32_t psm, uint32_t block, uint32_t bw, const Rect &rect);
+    template <typename Fn>
+    static bool forEachBlockInRect(uint32_t psm, uint32_t block, uint32_t bw, const Rect &rect, Fn &&fn);
     // Whether two rectangles of local memory share a block, given that they share a page.
     bool blocksOverlap(uint32_t psmA, uint32_t blockA, uint32_t bwA, const Rect *a, int na, uint32_t psmB, uint32_t blockB,
                        uint32_t bwB, const Rect &b);
@@ -262,6 +287,34 @@ private:
     mutable std::recursive_mutex m_mutex;
     ps2vk::Context m_vk;
     bool m_created = false;
+    // Upscaling: m_layers = m_scale^2 copies of local memory and its version area in m_vram,
+    // m_layerBytes apart (see the class comment).
+    uint32_t m_scale = 1, m_layers = 1;
+    bool m_scaleFromEnv = false;
+    VkDeviceSize m_layerBytes = 0;
+    // Where the layers differ: blocks the GPU drew since they were last written by a transfer or
+    // the CPU (a mask of 32 blocks per page), and the pages holding any. A texture read from such
+    // blocks is upscaled (F_HIRES), and uploads into such pages are merged (keeping the other
+    // layers' pixels around what they write).
+    std::array<uint32_t, kPageCount> m_hiresBlocks{};
+    PageSet m_hiresPages;
+    bool m_transferUnscaled = false; // the current transfer's blocks were taken out of m_hiresBlocks
+    uint64_t m_hiresCleared = 0, m_hiresPrims = 0; // pages a transfer made 1x again; primitives sampling hi-res
+    void markHires(uint32_t psm, uint32_t block, uint32_t bw, const Rect &rect, const PageSet &pages);
+    void clearHires(const PageSet &pages);
+    Rect m_batchDrawn{4096, 4096, -1, -1}; // union of the batch's PrimitivePages::drawn
+    void addDrawn(const Rect &r)
+    {
+        m_batchDrawn = Rect{std::min(m_batchDrawn.x0, r.x0), std::min(m_batchDrawn.y0, r.y0), std::max(m_batchDrawn.x1, r.x1),
+                            std::max(m_batchDrawn.y1, r.y1)};
+    }
+    bool samplesHires(const GpuState &st, const PrimitivePages &pages);
+    // Presentation: layers 1 and up of the hi-res pages, downloaded (layer - 1) * 4 MiB apart.
+    Buffer m_layerShadow;
+    uint64_t m_hiresLost = 0; // hi-res pages written whole by the CPU (their other layers' detail is gone)
+    // Layers 1 and up of `hires` into m_layerShadow.
+    void downloadLayers(const PageSet &hires);
+    static PageSet displayPages(const GSPresentationRequest &request);
     Buffer m_vram, m_shadow, m_tables, m_debug;
     // Copies of the pages the batch's feedback primitives sample, taken before it draws.
     Buffer m_snapshot;

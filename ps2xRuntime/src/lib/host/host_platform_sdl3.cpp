@@ -24,9 +24,9 @@ namespace ps2host
     namespace
     {
         constexpr uint32_t kFramesInFlight = 2;
-        // Largest GS display output shown (PS2 modes top out well below this).
-        constexpr uint32_t kMaxFrameWidth = 1024;
-        constexpr uint32_t kMaxFrameHeight = 1024;
+        // Largest GS display output shown: 640x512 at the GS renderer's largest internal scale (4).
+        constexpr uint32_t kMaxFrameWidth = 2560;
+        constexpr uint32_t kMaxFrameHeight = 2048;
 
         SDL_Scancode scancode(Key key)
         {

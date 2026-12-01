@@ -1130,7 +1130,7 @@ void GSThreadState::present(GS &gs, const GSPresentationRequest &request)
             vk->Flush();
             vk->Sync(GSSyncReason::Presentation);
             std::vector<uint8_t> vram = worker->takeBuffer();
-            vk->SnapshotForPresent(vram);
+            vk->SnapshotForPresent(vram, request);
             worker->post(gs, request, std::move(vram));
             return;
         }
@@ -1153,6 +1153,7 @@ void PresentWorker::run()
     ThreadNaming::SetCurrentThreadName("GSPresent");
     GSCpuBackend converter;
     std::vector<uint8_t> work;
+    std::vector<PresentationFrame> frames;
     for (;;)
     {
         GSPresentationRequest r;
@@ -1165,8 +1166,32 @@ void PresentWorker::run()
             owner = gs;
             pending = false;
         }
-        converter.Initialize(work.data(), static_cast<uint32_t>(work.size()));
-        GSThreadState::publish(*owner, converter.PresentFromLocalMemory(r));
+        // An upscaled snapshot holds one copy of local memory per sample layer
+        // (GSVulkanBackend::SnapshotForPresent): convert each, then interleave them.
+        constexpr size_t kLayerBytes = 4u << 20;
+        const uint32_t layers = static_cast<uint32_t>(work.size() / kLayerBytes);
+        uint32_t scale = 1;
+        while ((scale + 1u) * (scale + 1u) <= layers)
+            ++scale;
+        if (scale <= 1u)
+        {
+            converter.Initialize(work.data(), static_cast<uint32_t>(work.size()));
+            GSThreadState::publish(*owner, converter.PresentFromLocalMemory(r));
+        }
+        else
+        {
+            frames.resize(static_cast<size_t>(scale) * scale);
+            for (size_t layer = 0; layer < frames.size(); ++layer)
+            {
+                converter.Initialize(work.data() + layer * kLayerBytes, static_cast<uint32_t>(kLayerBytes));
+                frames[layer] = converter.PresentFromLocalMemory(r);
+            }
+            PresentationFrame upscaled;
+            if (GSVulkanBackend::InterleaveLayers(frames, scale, upscaled))
+                GSThreadState::publish(*owner, std::move(upscaled));
+            else
+                GSThreadState::publish(*owner, std::move(frames[0]));
+        }
         std::lock_guard<std::mutex> lock(mutex);
         giveBack(std::move(work));
         work = {};
@@ -1234,7 +1259,12 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
     outPixels.resize(packedRowBytes * static_cast<size_t>(outHeight));
     if (outWidth != 0u && outHeight != 0u)
     {
-        const size_t sourceRowBytes = static_cast<size_t>(kHostFrameWidth) * 4u;
+        // An upscaled frame (GSVulkanBackend::InterleaveLayers) is the 640x512 host frame buffer
+        // scaled: scale^2 times as large, rows kHostFrameWidth * scale apart.
+        size_t scale = 1;
+        while ((scale + 1u) * (scale + 1u) * kHostFrameWidth * 512u * 4u <= m_hostPresentationFrame.size())
+            ++scale;
+        const size_t sourceRowBytes = static_cast<size_t>(kHostFrameWidth) * scale * 4u;
         for (uint32_t y = 0; y < outHeight; ++y)
         {
             const size_t srcOffset = static_cast<size_t>(y) * sourceRowBytes;

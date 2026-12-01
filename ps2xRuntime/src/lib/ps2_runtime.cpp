@@ -8,6 +8,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_vulkan_backend.h"
+#include "runtime/ps2_game_patches.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_control.h"
 #include "ThreadNaming.h"
@@ -2591,6 +2592,8 @@ void PS2Runtime::run()
         if (!wantCpu)
         {
             auto backend = std::make_unique<GSVulkanBackend>();
+            // Internal resolution: "[gs] scale = 2" in ps2x_settings.ini (PS2X_GS_SCALE overrides).
+            backend->SetScale(static_cast<uint32_t>(std::max(1.0, ps2patch::settings().number("gs.scale", 1.0))));
             std::string error;
             if (backend->Create(error))
             {

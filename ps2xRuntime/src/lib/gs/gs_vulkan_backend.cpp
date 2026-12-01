@@ -65,7 +65,7 @@ namespace
 
     // State.flags (gs_raster.comp)
     constexpr uint32_t F_TME = 1u, F_FST = 2u, F_IIP = 4u, F_FGE = 8u, F_ABE = 16u, F_PABE = 32u, F_LINEAR = 64u,
-                       F_ZMASK = 128u, F_FBA = 256u, F_SNAPSHOT = 512u;
+                       F_ZMASK = 128u, F_FBA = 256u, F_SNAPSHOT = 512u, F_HIRES = 1024u;
 
     bool isTargetFormat(uint32_t psm)
     {
@@ -316,6 +316,19 @@ GSVulkanBackend::GSVulkanBackend()
     // primitive can reach instead of per-primitive texel bounds (0 = always per primitive).
     if (const char *t = std::getenv("PS2X_GS_TEXFAST"))
         m_texFastPages = static_cast<uint32_t>(std::atoi(t));
+    if (const char *scale = std::getenv("PS2X_GS_SCALE"); scale && *scale)
+    {
+        SetScale(static_cast<uint32_t>(std::atoi(scale)));
+        m_scaleFromEnv = true;
+    }
+}
+
+void GSVulkanBackend::SetScale(uint32_t scale)
+{
+    if (m_created || m_scaleFromEnv)
+        return;
+    m_scale = std::clamp<uint32_t>(scale, 1u, 4u);
+    m_layers = m_scale * m_scale;
 }
 
 GSVulkanBackend::~GSVulkanBackend()
@@ -331,7 +344,7 @@ GSVulkanBackend::~GSVulkanBackend()
         if (m_clutPipeline) vkDestroyPipeline(m_vk.device, m_clutPipeline, nullptr);
         if (m_pipelineLayout) vkDestroyPipelineLayout(m_vk.device, m_pipelineLayout, nullptr);
         if (m_setLayout) vkDestroyDescriptorSetLayout(m_vk.device, m_setLayout, nullptr);
-        for (Buffer *b : {&m_vram, &m_snapshot, &m_shadow, &m_tables, &m_debug, &m_clutCurrent})
+        for (Buffer *b : {&m_vram, &m_snapshot, &m_shadow, &m_layerShadow, &m_tables, &m_debug, &m_clutCurrent})
             destroyBuffer(*b);
         for (Slot &slot : m_slots)
         {
@@ -430,7 +443,7 @@ bool GSVulkanBackend::createPipeline(std::string &error)
     setInfo.pBindings = bindings;
     vkCreateDescriptorSetLayout(m_vk.device, &setInfo, nullptr, &m_setLayout);
 
-    VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, 20};
+    VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, 24};
     VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     layoutInfo.setLayoutCount = 1;
     layoutInfo.pSetLayouts = &m_setLayout;
@@ -449,11 +462,16 @@ bool GSVulkanBackend::createPipeline(std::string &error)
             error = std::string("vkCreateShaderModule: ") + ps2vk::resultName(r);
             return false;
         }
+        // gs_raster.comp's kScaled: the layer (upscaling) code is compiled in only when it is used.
+        const uint32_t scaled = m_scale > 1u ? 1u : 0u;
+        const VkSpecializationMapEntry entry{0, 0, sizeof(uint32_t)};
+        const VkSpecializationInfo specialization{1, &entry, sizeof(scaled), &scaled};
         VkComputePipelineCreateInfo pipeInfo{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         pipeInfo.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         pipeInfo.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
         pipeInfo.stage.module = module;
         pipeInfo.stage.pName = "main";
+        pipeInfo.stage.pSpecializationInfo = &specialization;
         pipeInfo.layout = m_pipelineLayout;
         const VkResult r = vkCreateComputePipelines(m_vk.device, VK_NULL_HANDLE, 1, &pipeInfo, nullptr, &pipeline);
         vkDestroyShaderModule(m_vk.device, module, nullptr);
@@ -524,6 +542,37 @@ void GSVulkanBackend::uploadTables()
     std::memcpy(m_tables.mapped, entries.data(), entries.size() * sizeof(uint16_t));
 }
 
+bool GSVulkanBackend::createHostCachedBuffer(Buffer &buffer, VkDeviceSize size, std::string &error)
+{
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = size;
+    info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    vkCreateBuffer(m_vk.device, &info, nullptr, &buffer.buffer);
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(m_vk.device, buffer.buffer, &req);
+    uint32_t type = m_vk.findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                                                VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    if (type == UINT32_MAX)
+        type = m_vk.findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (type == UINT32_MAX)
+    {
+        error = "no host-visible memory for the GS shadow";
+        return false;
+    }
+    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    alloc.allocationSize = req.size;
+    alloc.memoryTypeIndex = type;
+    if (vkAllocateMemory(m_vk.device, &alloc, nullptr, &buffer.memory) != VK_SUCCESS)
+    {
+        error = "vkAllocateMemory (GS shadow) failed";
+        return false;
+    }
+    vkBindBufferMemory(m_vk.device, buffer.buffer, buffer.memory, 0);
+    vkMapMemory(m_vk.device, buffer.memory, 0, VK_WHOLE_SIZE, 0, &buffer.mapped);
+    buffer.size = size;
+    return true;
+}
+
 bool GSVulkanBackend::Create(std::string &error)
 {
     if (!m_vk.createInstance("ps2x-gs", {}, error) || !m_vk.createComputeDevice(error))
@@ -536,9 +585,17 @@ bool GSVulkanBackend::Create(std::string &error)
     }
     const VkBufferUsageFlags storage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
     const VkBufferUsageFlags copy = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    // Local memory, then the version area (kVersionSlots pages).
-    if (!createBuffer(m_vram, kMemorySize + kVersionSlots * kPageSize, storage | copy, false, error) ||
-        !createBuffer(m_snapshot, kMemorySize, storage | copy, false, error) ||
+    // Local memory, then the version area (kVersionSlots pages), once per layer.
+    m_layerBytes = kMemorySize + static_cast<VkDeviceSize>(kVersionSlots) * kPageSize;
+    {
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(m_vk.physicalDevice, &props);
+        while (m_scale > 1u && m_layerBytes * m_scale * m_scale > props.limits.maxStorageBufferRange)
+            --m_scale;
+        m_layers = m_scale * m_scale;
+    }
+    if (!createBuffer(m_vram, m_layerBytes * m_layers, storage | copy, false, error) ||
+        !createBuffer(m_snapshot, static_cast<VkDeviceSize>(kMemorySize) * m_layers, storage | copy, false, error) ||
         !createBuffer(m_tables, kTableEntries * 2u, storage, true, error) ||
         !createBuffer(m_debug, 16u + 4096u * 16u, storage, true, error) ||
         // Written by the GPU; mapped so a CPU-drawn primitive can fetch it (syncCpuClut).
@@ -561,36 +618,11 @@ bool GSVulkanBackend::Create(std::string &error)
             return false;
 
     // The shadow is read by the CPU a lot (presentation, CLUTs, readbacks): host-cached memory.
-    {
-        VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        info.size = kMemorySize;
-        info.usage = copy;
-        vkCreateBuffer(m_vk.device, &info, nullptr, &m_shadow.buffer);
-        VkMemoryRequirements req;
-        vkGetBufferMemoryRequirements(m_vk.device, m_shadow.buffer, &req);
-        uint32_t type = m_vk.findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                                                                    VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-        if (type == UINT32_MAX)
-            type = m_vk.findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        if (type == UINT32_MAX)
-        {
-            error = "no host-visible memory for the GS shadow";
-            return false;
-        }
-        VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        alloc.allocationSize = req.size;
-        alloc.memoryTypeIndex = type;
-        if (vkAllocateMemory(m_vk.device, &alloc, nullptr, &m_shadow.memory) != VK_SUCCESS)
-        {
-            error = "vkAllocateMemory (GS shadow) failed";
-            return false;
-        }
-        vkBindBufferMemory(m_vk.device, m_shadow.buffer, m_shadow.memory, 0);
-        vkMapMemory(m_vk.device, m_shadow.memory, 0, VK_WHOLE_SIZE, 0, &m_shadow.mapped);
-        m_shadow.size = kMemorySize;
-        m_shadowBytes = static_cast<uint8_t *>(m_shadow.mapped);
-        std::memset(m_shadowBytes, 0, kMemorySize);
-    }
+    if (!createHostCachedBuffer(m_shadow, kMemorySize, error) ||
+        (m_layers > 1u && !createHostCachedBuffer(m_layerShadow, static_cast<VkDeviceSize>(kMemorySize) * (m_layers - 1u), error)))
+        return false;
+    m_shadowBytes = static_cast<uint8_t *>(m_shadow.mapped);
+    std::memset(m_shadowBytes, 0, kMemorySize);
 
     if (!createPipeline(error))
         return false;
@@ -666,7 +698,10 @@ bool GSVulkanBackend::Create(std::string &error)
         checkBlockLayout();
     }
     m_created = true;
-    std::cerr << "[gs-vk] GPU rasterizer ready" << std::endl;
+    std::cerr << "[gs-vk] GPU rasterizer ready";
+    if (m_scale > 1u)
+        std::cerr << " (internal resolution x" << m_scale << ")";
+    std::cerr << std::endl;
     return true;
 }
 
@@ -831,6 +866,12 @@ namespace
 
 bool GSVulkanBackend::addBlocksForRect(BlockSet &blocks, uint32_t psm, uint32_t block, uint32_t bw, const Rect &r)
 {
+    return forEachBlockInRect(psm, block, bw, r, [&](uint32_t b) { blocks.set(b); });
+}
+
+template <typename Fn>
+bool GSVulkanBackend::forEachBlockInRect(uint32_t psm, uint32_t block, uint32_t bw, const Rect &r, Fn &&fn)
+{
     if (r.x1 < r.x0 || r.y1 < r.y0)
         return true;
     if (r.x0 < 0 || r.y0 < 0 || r.x1 > 2047 || r.y1 > 2047)
@@ -866,7 +907,7 @@ bool GSVulkanBackend::addBlocksForRect(BlockSet &blocks, uint32_t psm, uint32_t 
         {
             const uint32_t page = (by / rows) * stride + bx / cols;
             const uint32_t inPage = table[(by % rows) * cols + bx % cols] ^ xorBlock;
-            blocks.set((block + page * 32u + inPage) % kBlockCount);
+            fn((block + page * 32u + inPage) % kBlockCount);
         }
     return true;
 }
@@ -1103,9 +1144,11 @@ bool GSVulkanBackend::buildPrimitive(const GSPrimitiveBatch &batch, GpuPrim &p, 
         const float fy1 = v1.y - static_cast<float>(ofy);
         const float fx2 = v2.x - static_cast<float>(ofx);
         const float fy2 = v2.y - static_cast<float>(ofy);
-        int minX = static_cast<int>(std::floor(std::min({fx0, fx1, fx2})));
+        // Upscaled, a pixel's samples lie up to a pixel right of / below its centre.
+        const int lead = m_layers > 1u ? 1 : 0;
+        int minX = static_cast<int>(std::floor(std::min({fx0, fx1, fx2}))) - lead;
         int maxX = static_cast<int>(std::ceil(std::max({fx0, fx1, fx2})));
-        int minY = static_cast<int>(std::floor(std::min({fy0, fy1, fy2})));
+        int minY = static_cast<int>(std::floor(std::min({fy0, fy1, fy2}))) - lead;
         int maxY = static_cast<int>(std::ceil(std::max({fy0, fy1, fy2})));
         minX = GSInternal::clampInt(minX, ctx.scissor.x0, ctx.scissor.x1);
         maxX = GSInternal::clampInt(maxX, ctx.scissor.x0, ctx.scissor.x1);
@@ -1160,6 +1203,13 @@ bool GSVulkanBackend::buildPrimitive(const GSPrimitiveBatch &batch, GpuPrim &p, 
     // Pages
     pages.depthUsed = si.depthUsed;
     pages.target = Rect{p.minX, p.minY, p.maxX, p.maxY};
+    pages.drawn = pages.target;
+    if (p.kind == 0u)
+    {
+        // The bounds reach a pixel past the last one whose samples (x + 0.5 .. x + 1) can be inside.
+        pages.drawn.x1 = std::max(p.minX, std::min(p.maxX, static_cast<int>(std::floor(std::max({p.fx0, p.fx1, p.fx2}) - 0.5f + 1.0f / 32.0f))));
+        pages.drawn.y1 = std::max(p.minY, std::min(p.maxY, static_cast<int>(std::floor(std::max({p.fy0, p.fy1, p.fy2}) - 0.5f + 1.0f / 32.0f))));
+    }
     pages.frame = pagesForRect(st.fpsm, st.fbp, st.fbw, p.minX, p.minY, p.maxX, p.maxY);
     if (pages.depthUsed)
         pages.depth = pagesForRect(st.zpsm, st.zbp, st.fbw, p.minX, p.minY, p.maxX, p.maxY);
@@ -1205,13 +1255,15 @@ bool GSVulkanBackend::buildPrimitive(const GSPrimitiveBatch &batch, GpuPrim &p, 
                 const float invQ = 1.0f / fabsQ(1.0f);
                 return normalized * invQ * static_cast<float>(size);
             };
-            auto at = [&](float a0, float a1, int pixel, int origin, float span, uint32_t size)
+            auto at = [&](float a0, float a1, int pixel, int origin, float span, uint32_t size, float sample)
             {
-                const float t = (static_cast<float>(pixel - origin) + 0.5f) / span;
+                const float t = (static_cast<float>(pixel - origin) + sample) / span;
                 return coordinate(a0 + (a1 - a0) * t, size);
             };
-            include(at(p.su0, p.su1, p.minX, p.ux0, p.spriteW, st.texW), at(p.sv0, p.sv1, p.minY, p.uy0, p.spriteH, st.texH));
-            include(at(p.su0, p.su1, p.maxX, p.ux0, p.spriteW, st.texW), at(p.sv0, p.sv1, p.maxY, p.uy0, p.spriteH, st.texH));
+            // The last layer's samples are the furthest from the first pixel's centre.
+            const float last = 0.5f + static_cast<float>(m_scale - 1u) / static_cast<float>(m_scale);
+            include(at(p.su0, p.su1, p.minX, p.ux0, p.spriteW, st.texW, 0.5f), at(p.sv0, p.sv1, p.minY, p.uy0, p.spriteH, st.texH, 0.5f));
+            include(at(p.su0, p.su1, p.maxX, p.ux0, p.spriteW, st.texW, last), at(p.sv0, p.sv1, p.maxY, p.uy0, p.spriteH, st.texH, last));
             exact = true;
         }
         else if (state.prim.fst)
@@ -1256,6 +1308,12 @@ bool GSVulkanBackend::buildPrimitive(const GSPrimitiveBatch &batch, GpuPrim &p, 
                 const int margin = state.linearFilter ? 1 : 0;
                 a = static_cast<int>(std::floor(lo[index])) - margin;
                 b = static_cast<int>(std::ceil(hi[index])) + margin;
+            }
+            if (finite && m_layers > 1u)
+            {
+                // Upscaled reads (prepareAxisHires) can pick the texel before the 1x one.
+                a -= 1;
+                b += 1;
             }
             switch (mode)
             {
@@ -1504,6 +1562,7 @@ bool GSVulkanBackend::submitPixels(const GSPrimitiveBatch &batch)
         queuePrimitive(p, st, batch);
         m_primTexture.resize(m_batchPrims.size());
         ++m_pixelsQueued;
+        addDrawn(Rect{px.x, px.y, px.x, px.y});
     }
     m_batchWritten |= written;
     return true;
@@ -1547,6 +1606,11 @@ void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
                 flushGpu(FlushReason::Texture); // it samples what the batch draws
             else if ((written & m_batchRead).any())
                 flushGpu(FlushReason::Hazard); // tiles run in parallel: an earlier primitive's reads could see these writes
+            if (m_layers > 1u && (state.flags & F_TME) != 0u && samplesHires(state, pages))
+            {
+                state.flags |= F_HIRES; // a texture drawn upscaled (the batch draws none of the pages it samples)
+                ++m_hiresPrims;
+            }
             ++m_gpuPrims;
             if (snapshot)
             {
@@ -1560,6 +1624,7 @@ void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
                 m_primTexture.resize(m_batchPrims.size()); // reads the snapshot, never a version
                 m_batchSnapshot |= pages.texture;
                 m_batchWritten |= written;
+                addDrawn(pages.drawn);
             }
             else
             {
@@ -1567,6 +1632,7 @@ void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
                 m_primTexture.resize(m_batchPrims.size());
                 m_primTexture.back() = pages.texture;
                 m_batchWritten |= written;
+                addDrawn(pages.drawn);
                 m_batchRead |= pages.texture;
             }
         }
@@ -1577,7 +1643,8 @@ void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
 
 // --- execution ------------------------------------------------------------------------------------
 
-void GSVulkanBackend::recordPageCopies(VkCommandBuffer cmd, VkBuffer source, VkBuffer destination, const PageSet &pages)
+void GSVulkanBackend::recordPageCopies(VkCommandBuffer cmd, VkBuffer source, VkBuffer destination, const PageSet &pages, uint32_t layers,
+                                       VkDeviceSize sourceStride, VkDeviceSize destinationStride)
 {
     std::vector<VkBufferCopy> regions;
     for (size_t page = pages._Find_first(); page < kPageCount; page = pages._Find_next(page))
@@ -1590,7 +1657,63 @@ void GSVulkanBackend::recordPageCopies(VkCommandBuffer cmd, VkBuffer source, VkB
     }
     if (regions.empty())
         return;
+    const size_t perLayer = regions.size();
+    for (uint32_t layer = 1; layer < layers; ++layer)
+        for (size_t i = 0; i < perLayer; ++i)
+            regions.push_back({regions[i].srcOffset + layer * sourceStride, regions[i].dstOffset + layer * destinationStride, regions[i].size});
     vkCmdCopyBuffer(cmd, source, destination, static_cast<uint32_t>(regions.size()), regions.data());
+}
+
+void GSVulkanBackend::replicateToLayers(std::vector<VkBufferCopy> &regions, bool source) const
+{
+    const size_t perLayer = regions.size();
+    for (uint32_t layer = 1; layer < m_layers; ++layer)
+        for (size_t i = 0; i < perLayer; ++i)
+        {
+            VkBufferCopy r = regions[i];
+            r.dstOffset += layer * m_layerBytes;
+            if (source)
+                r.srcOffset += layer * m_layerBytes;
+            regions.push_back(r);
+        }
+}
+
+void GSVulkanBackend::markHires(uint32_t psm, uint32_t block, uint32_t bw, const Rect &rect, const PageSet &pages)
+{
+    if (!forEachBlockInRect(psm, block, bw, rect, [&](uint32_t b) { m_hiresBlocks[b / 32u] |= 1u << (b % 32u); }))
+        for (size_t page = pages._Find_first(); page < kPageCount; page = pages._Find_next(page))
+            m_hiresBlocks[page] = ~0u; // layout not modelled: the whole pages
+    for (size_t page = pages._Find_first(); page < kPageCount; page = pages._Find_next(page))
+        if (m_hiresBlocks[page] != 0u)
+            m_hiresPages.set(page);
+}
+
+void GSVulkanBackend::clearHires(const PageSet &pages)
+{
+    const PageSet lost = pages & m_hiresPages;
+    if (lost.none())
+        return;
+    m_hiresLost += lost.count();
+    for (size_t page = lost._Find_first(); page < kPageCount; page = lost._Find_next(page))
+        m_hiresBlocks[page] = 0u;
+    m_hiresPages &= ~lost;
+}
+
+bool GSVulkanBackend::samplesHires(const GpuState &st, const PrimitivePages &pages)
+{
+    if ((pages.texture & m_hiresPages).none())
+        return false;
+    bool hit = false;
+    auto test = [&](const Rect &r)
+    {
+        if (!forEachBlockInRect(st.tpsm, st.tbp0, st.tbw, r, [&](uint32_t b) { hit |= ((m_hiresBlocks[b / 32u] >> (b % 32u)) & 1u) != 0u; }))
+            hit = true;
+    };
+    if (pages.texelRects == 0)
+        test(Rect{0, 0, static_cast<int>(std::min<uint32_t>(st.texW, 2048u)) - 1, static_cast<int>(std::min<uint32_t>(st.texH, 2048u)) - 1});
+    for (int i = 0; i < pages.texelRects && !hit; ++i)
+        test(pages.texels[i]);
+    return hit;
 }
 
 void GSVulkanBackend::submitAndWait(VkCommandBuffer cmd)
@@ -1754,6 +1877,7 @@ void GSVulkanBackend::flushGpu(FlushReason reason)
         std::memcpy(static_cast<uint32_t *>(slot->versions.mapped) + versionBase, m_versionScratch.data(), kVersionTableWords * 4u);
         slot->versionsUsed += kVersionTableWords;
     }
+    replicateToLayers(uploads, false); // the same pages in every layer
 
     VkCommandBuffer cmd = slot->cmd;
     writeTimestamp(*slot);
@@ -1772,14 +1896,14 @@ void GSVulkanBackend::flushGpu(FlushReason reason)
     }
     if (m_batchSnapshot.any())
     {
-        recordPageCopies(cmd, m_vram.buffer, m_snapshot.buffer, m_batchSnapshot);
+        recordPageCopies(cmd, m_vram.buffer, m_snapshot.buffer, m_batchSnapshot, m_layers, m_layerBytes, kMemorySize);
         fullBarrier(cmd);
         m_snapshotPages += m_batchSnapshot.count();
     }
     if (clutLoads != 0u)
     {
         // Phase 0 reads every load's entries, phase 1 builds the snapshots from them.
-        uint32_t clutPush[5] = {clutLoadBase, clutLoads, clutSnapshotBase, versionBase, 0u};
+        uint32_t clutPush[6] = {clutLoadBase, clutLoads, clutSnapshotBase, versionBase, 0u, m_scale};
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_clutPipeline);
         vkCmdPushConstants(cmd, m_pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(clutPush), clutPush);
         vkCmdDispatch(cmd, clutLoads, 1, 1);
@@ -1793,10 +1917,11 @@ void GSVulkanBackend::flushGpu(FlushReason reason)
         slot->clutSnapshotsUsed += clutLoads + 1u;
     }
     writeTimestamp(*slot);
-    const int32_t push[5] = {m_debugX, m_debugY, static_cast<int32_t>(tileBase), static_cast<int32_t>(versionBase), 0};
+    const int32_t push[6] = {m_debugX, m_debugY, static_cast<int32_t>(tileBase), static_cast<int32_t>(versionBase), 0,
+                             static_cast<int32_t>(m_scale)};
     vkCmdPushConstants(cmd, m_pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push);
     if (activeTiles != 0u)
-        vkCmdDispatch(cmd, activeTiles, 1, 1);
+        vkCmdDispatch(cmd, activeTiles, m_layers, 1);
     writeTimestamp(*slot);
     if (m_gpuTiming)
         slot->segmentSizes.push_back({activeTiles, static_cast<uint32_t>(m_binPairs.size()), maxTile});
@@ -1815,6 +1940,19 @@ void GSVulkanBackend::flushGpu(FlushReason reason)
     else if (++slot->segments >= 16u)
         submitOpen(); // keep the GPU busy while recording continues
 
+    if (m_layers > 1u && !m_batchPrims.empty())
+    {
+        // Pages uploaded whole above are the same in every layer again (markCpuWrite cleared them);
+        // what the segment draws differs. One target per segment: the union of its primitives.
+        const Rect drawn = m_batchDrawn;
+        const GpuState &target = m_batchStates.front();
+        bool depth = false;
+        for (const GpuState &state : m_batchStates)
+            depth |= (state.flags & F_ZMASK) == 0u;
+        markHires(target.fpsm, target.fbp, target.fbw, drawn, m_batchWritten);
+        if (depth)
+            markHires(target.zpsm, target.zbp, target.fbw, drawn, m_batchWritten);
+    }
     m_cpuDirty.reset();
     m_gpuDirty |= m_batchWritten;
     ++m_gpuBatches;
@@ -1862,6 +2000,7 @@ void GSVulkanBackend::flushGpu(FlushReason reason)
     m_batchWritten.reset();
     m_batchRead.reset();
     m_batchSnapshot.reset();
+    m_batchDrawn = Rect{4096, 4096, -1, -1};
     m_haveLastClut = false;
     m_epoch = 0u;
     m_versions.clear();
@@ -1895,6 +2034,7 @@ void GSVulkanBackend::recordGpuVersionCopies(VkCommandBuffer cmd)
 {
     if (m_gpuVersionCopies.empty())
         return;
+    replicateToLayers(m_gpuVersionCopies, true);
     vkCmdCopyBuffer(cmd, m_vram.buffer, m_vram.buffer, static_cast<uint32_t>(m_gpuVersionCopies.size()), m_gpuVersionCopies.data());
     m_gpuVersionCopies.clear();
 }
@@ -1955,10 +2095,10 @@ void GSVulkanBackend::applyMerges(Slot &slot)
         }
         out += kMergeWords;
     }
-    const uint32_t push[5] = {base, count, 0u, 0u, 2u};
+    const uint32_t push[6] = {base, count, 0u, 0u, 2u, m_scale};
     vkCmdBindPipeline(slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_clutPipeline);
     vkCmdPushConstants(slot.cmd, m_pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push);
-    vkCmdDispatch(slot.cmd, count, 1, 1);
+    vkCmdDispatch(slot.cmd, count, m_layers, 1); // into every layer
     vkCmdBindPipeline(slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_pipeline);
     slot.mergesUsed += count;
     m_mergedPages += count;
@@ -1998,7 +2138,8 @@ void GSVulkanBackend::versionSampledPages(const PageSet &write)
     for (size_t page = sampled._Find_first(); page < kPageCount; page = sampled._Find_next(page))
     {
         const uint32_t v = static_cast<uint32_t>(m_versions.size());
-        if (m_gpuDirty.test(page))
+        // Hi-res pages the CPU has not written since: the GPU's copy holds every layer's pixels.
+        if (m_gpuDirty.test(page) || (m_layers > 1u && m_hiresPages.test(page) && !m_cpuDirty.test(page)))
         {
             m_versions.push_back({static_cast<uint32_t>(page), m_epoch, kGpuVersion});
             m_gpuVersionCopies.push_back({static_cast<VkDeviceSize>(page) * kPageSize, kMemorySize + static_cast<VkDeviceSize>(v) * kPageSize, kPageSize});
@@ -2019,6 +2160,7 @@ void GSVulkanBackend::versionSampledPages(const PageSet &write)
 
 void GSVulkanBackend::markCpuWrite(const PageSet &write)
 {
+    clearHires(write); // uploaded whole to every layer at the next segment
     m_cpuDirty |= write;
     m_gpuDirty &= ~write;
 }
@@ -2141,6 +2283,9 @@ void GSVulkanBackend::reportStats()
     for (size_t i = 1; i < static_cast<size_t>(Fallback::Count); ++i)
         if (m_fallbacks[i] != 0u)
             std::cerr << " " << fallbackName(i) << "=" << m_fallbacks[i];
+    if (m_layers > 1u)
+        std::cerr << " scale=" << m_scale << " hiresPages=" << m_hiresPages.count() << " hiresLost=" << m_hiresLost
+                  << " hiresCleared=" << m_hiresCleared << " hiresPrims=" << m_hiresPrims;
     if (m_ref)
         std::cerr << " verified=" << m_verifyBatches << " mismatched=" << m_verifyMismatches;
     std::cerr << std::endl;
@@ -2217,6 +2362,8 @@ void GSVulkanBackend::Initialize(uint8_t *vram, uint32_t vramSize)
         std::memcpy(m_shadowBytes, vram, kMemorySize);
     m_cpuDirty = allPages();
     m_gpuDirty.reset();
+    m_hiresPages.reset();
+    m_hiresBlocks.fill(0u);
     m_mergePages.reset();
     m_transferMerges = false;
     if (m_ref)
@@ -2322,6 +2469,7 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
 {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     m_transfer = command;
+    m_transferUnscaled = false;
     if (command.direction == 1u)
         cpuAccess(transferReadPages(), {}, Access::TransferSetup);
     else if (command.direction == 2u)
@@ -2329,7 +2477,7 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
     m_cpu.BeginTransfer(command);
     if (command.direction == 2u)
         markCpuWrite(transferWritePages());
-    m_transferMerges = m_mask && command.direction == 0u && (transferWritePages() & (m_gpuDirty | m_batchWritten)).any();
+    m_transferMerges = m_mask && command.direction == 0u && (transferWritePages() & (m_gpuDirty | m_batchWritten | m_hiresPages)).any();
     if (m_transferMerges)
         m_mask->BeginTransfer(command);
     if (m_ref)
@@ -2343,10 +2491,28 @@ void GSVulkanBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
     if (m_gpuVersioning)
         versionSampledPages(write);
     // Pages the GPU owns (or is about to: the batch draws them, and the access below cuts it) are
-    // merged on the GPU rather than downloaded.
-    const PageSet merge = m_transferMerges ? (write & (m_gpuDirty | m_batchWritten)) : PageSet{};
+    // merged on the GPU rather than downloaded; so are upscaled pages, whose other layers an upload
+    // of the whole page would overwrite with the 1x pixels.
+    const PageSet merge = m_transferMerges ? (write & (m_gpuDirty | m_batchWritten | m_hiresPages)) : PageSet{};
     cpuAccess({}, write, Access::Upload, merge);
     m_cpu.UploadImage(data, sizeBytes);
+    if (!m_transferUnscaled && (write & m_hiresPages).any())
+    {
+        // What the transfer writes is the same in every layer once merged (the batch that drew
+        // there was cut above): those blocks are no longer upscaled.
+        const auto &t = m_transfer;
+        const Rect rect{static_cast<int>(t.trxpos.dsax), static_cast<int>(t.trxpos.dsay), static_cast<int>(t.trxpos.dsax + t.trxreg.rrw) - 1,
+                        static_cast<int>(t.trxpos.dsay + t.trxreg.rrh) - 1};
+        if (forEachBlockInRect(t.bitbltbuf.dpsm, t.bitbltbuf.dbp, std::max<uint32_t>(t.bitbltbuf.dbw, 1u), rect,
+                               [&](uint32_t b) { m_hiresBlocks[b / 32u] &= ~(1u << (b % 32u)); }))
+            for (size_t page = write._Find_first(); page < kPageCount; page = write._Find_next(page))
+                if (m_hiresBlocks[page] == 0u && m_hiresPages.test(page))
+                {
+                    m_hiresPages.reset(page);
+                    ++m_hiresCleared;
+                }
+        m_transferUnscaled = true;
+    }
     if (m_transferMerges)
     {
         const PageSet fresh = merge & ~m_mergePages;
@@ -2404,12 +2570,114 @@ void GSVulkanBackend::ReportStats()
     reportStats();
 }
 
-void GSVulkanBackend::SnapshotForPresent(std::vector<uint8_t> &out)
+void GSVulkanBackend::SnapshotForPresent(std::vector<uint8_t> &out, const GSPresentationRequest &request)
 {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     preparePresent();
-    out.resize(kMemorySize);
+    out.resize(static_cast<size_t>(kMemorySize) * m_layers);
     std::memcpy(out.data(), m_shadowBytes, kMemorySize);
+    if (m_layers == 1u)
+        return;
+    // Other layers, only where the display conversion reads: the 1x pixels where the layers agree,
+    // their own where they were drawn upscaled.
+    const PageSet shown = displayPages(request);
+    const PageSet hires = m_hiresPages & shown;
+    downloadLayers(hires);
+    const auto *layers = static_cast<const uint8_t *>(m_layerShadow.mapped);
+    for (uint32_t layer = 1; layer < m_layers; ++layer)
+    {
+        uint8_t *dst = out.data() + static_cast<size_t>(layer) * kMemorySize;
+        const uint8_t *src = layers + static_cast<size_t>(layer - 1u) * kMemorySize;
+        for (size_t page = shown._Find_first(); page < kPageCount; page = shown._Find_next(page))
+            std::memcpy(dst + page * kPageSize, (hires.test(page) ? src : m_shadowBytes) + page * kPageSize, kPageSize);
+    }
+}
+
+GSVulkanBackend::PageSet GSVulkanBackend::displayPages(const GSPresentationRequest &request)
+{
+    // What GSCpuBackend::PresentFromLocalMemory can read: each display circuit's rectangle, and the
+    // preferred source and context frames it may show instead, at the larger circuit's size.
+    uint32_t width = 0, height = 0;
+    for (const uint64_t display : {request.display1, request.display2})
+    {
+        const uint32_t dw = static_cast<uint32_t>((display >> 32) & 0x0FFFu);
+        const uint32_t magh = static_cast<uint32_t>((display >> 23) & 0x0Fu);
+        width = std::max(width, (dw + 1u) / (magh + 1u));
+        height = std::max(height, static_cast<uint32_t>((display >> 44) & 0x07FFu) + 1u);
+    }
+    width = std::clamp<uint32_t>(width, 64u, 640u);
+    height = std::clamp<uint32_t>(height, 64u, 512u);
+    PageSet pages;
+    auto add = [&](uint32_t fbp, uint32_t fbw, uint32_t psm, uint32_t x, uint32_t y)
+    {
+        pages |= pagesForRect(psm, fbp * 32u, std::max<uint32_t>(fbw, 1u), static_cast<int>(x), static_cast<int>(y),
+                              static_cast<int>(x + width - 1u), static_cast<int>(y + height - 1u));
+    };
+    for (const uint64_t dispfb : {request.dispfb1, request.dispfb2})
+        add(static_cast<uint32_t>(dispfb & 0x1FFu), static_cast<uint32_t>((dispfb >> 9) & 0x3Fu), static_cast<uint32_t>((dispfb >> 15) & 0x1Fu),
+            static_cast<uint32_t>((dispfb >> 32) & 0x7FFu), static_cast<uint32_t>((dispfb >> 43) & 0x7FFu));
+    if (request.hasPreferredSource)
+        add(request.preferredSource.fbp, request.preferredSource.fbw, request.preferredSource.psm, 0u, 0u);
+    for (const GSFrameReg &frame : request.contextFrames)
+        add(frame.fbp, frame.fbw, frame.psm, 0u, 0u);
+    return pages;
+}
+
+void GSVulkanBackend::downloadLayers(const PageSet &hires)
+{
+    // After preparePresent: the batch is flushed and layer 0 is downloaded; merges still pending
+    // apply to every layer first.
+    if (hires.none())
+        return;
+    if (m_mergePages.any())
+        flushMerges();
+    Slot &slot = openSlot();
+    fullBarrier(slot.cmd);
+    std::vector<VkBufferCopy> regions;
+    for (size_t page = hires._Find_first(); page < kPageCount; page = hires._Find_next(page))
+        for (uint32_t layer = 1; layer < m_layers; ++layer)
+            regions.push_back({layer * m_layerBytes + page * kPageSize, (layer - 1u) * static_cast<VkDeviceSize>(kMemorySize) + page * kPageSize,
+                               kPageSize});
+    vkCmdCopyBuffer(slot.cmd, m_vram.buffer, m_layerShadow.buffer, static_cast<uint32_t>(regions.size()), regions.data());
+    hostBarrier(slot.cmd);
+    submitOpen();
+    waitAll();
+}
+
+bool GSVulkanBackend::InterleaveLayers(std::vector<PresentationFrame> &frames, uint32_t scale, PresentationFrame &out)
+{
+    // Host frames are kHostFrameWidth x kHostFrameHeight buffers (rows kHostFrameWidth apart, see
+    // GSCpuBackend); the upscaled one is the same scaled, so its row stride is kHostFrameWidth * scale.
+    constexpr uint32_t kHostFrameWidth = 640u, kHostFrameHeight = 512u;
+    if (frames.empty() || frames.size() != static_cast<size_t>(scale) * scale)
+        return false;
+    const uint32_t w = frames[0].width, h = frames[0].height;
+    if (w > kHostFrameWidth || h > kHostFrameHeight)
+        return false;
+    for (const PresentationFrame &f : frames)
+        if (f.width != w || f.height != h || f.pixels.size() < static_cast<size_t>(kHostFrameWidth) * h * 4u)
+            return false;
+    const uint32_t stride = kHostFrameWidth * scale;
+    out.width = w * scale;
+    out.height = h * scale;
+    out.displayFbp = frames[0].displayFbp;
+    out.sourceFbp = frames[0].sourceFbp;
+    out.usedPreferred = frames[0].usedPreferred;
+    out.pixels.assign(static_cast<size_t>(stride) * kHostFrameHeight * scale * 4u, 0u);
+    auto *dst = reinterpret_cast<uint32_t *>(out.pixels.data());
+    for (uint32_t j = 0; j < scale; ++j)
+        for (uint32_t i = 0; i < scale; ++i)
+        {
+            const auto *src = reinterpret_cast<const uint32_t *>(frames[j * scale + i].pixels.data());
+            for (uint32_t y = 0; y < h; ++y)
+            {
+                uint32_t *row = dst + static_cast<size_t>(y * scale + j) * stride + i;
+                const uint32_t *in = src + static_cast<size_t>(y) * kHostFrameWidth;
+                for (uint32_t x = 0; x < w; ++x)
+                    row[static_cast<size_t>(x) * scale] = in[x];
+            }
+        }
+    return true;
 }
 
 void GSVulkanBackend::preparePresent()

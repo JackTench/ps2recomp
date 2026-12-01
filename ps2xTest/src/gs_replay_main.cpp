@@ -3,6 +3,7 @@
 //
 //   PS2X_GS_CAPTURE=<file>,<first vblank>,<vblanks>   (in the game run: writes the capture)
 //   ps2x_gs_replay <capture> [reps] [--cpu] [--profile]
+//   PS2X_GS_SCALE=<n>: upscaled; PS2X_GS_REPLAY_PPM=<file>: writes the last presented frame
 //
 // Each run starts from the captured local memory and registers. Prints time per run and a hash of
 // local memory at the end; PS2X_GS_VRAMHASH=1 adds the Vulkan backend's hash per present, so two
@@ -128,6 +129,22 @@ int main(int argc, char **argv)
         done = true;
         sampler.join();
         writeProfile();
+    }
+    // PS2X_GS_REPLAY_PPM=<file>: the last presented frame (upscaled with PS2X_GS_SCALE), as PPM.
+    if (const char *ppm = std::getenv("PS2X_GS_REPLAY_PPM"); ppm && *ppm)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300)); // the present thread's conversion
+        std::vector<uint8_t> pixels;
+        uint32_t w = 0, h = 0;
+        if (gs.copyLatchedHostPresentationFrame(pixels, w, h, nullptr, nullptr, nullptr) && w && h)
+            if (std::FILE *f = std::fopen(ppm, "wb"))
+            {
+                std::fprintf(f, "P6\n%u %u\n255\n", w, h);
+                for (size_t i = 0; i < static_cast<size_t>(w) * h; ++i)
+                    std::fwrite(pixels.data() + i * 4u, 1, 3, f);
+                std::fclose(f);
+                std::fprintf(stderr, "[gs-replay] wrote %ux%u frame to %s\n", w, h, ppm);
+            }
     }
     return result;
 }
