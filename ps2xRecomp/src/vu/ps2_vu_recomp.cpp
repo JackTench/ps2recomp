@@ -16,7 +16,8 @@
 //
 // Flags are computed only where something can read them: status when some code of the unit has
 // FSEQ/FSAND/FSOR, MAC for the FMAC ops a MAC reader can observe (all of them if a reader can see
-// flags set before its region was entered).
+// flags set before its region was entered). VU0 keeps MAC/status exact for the EE (CFC2) unless
+// the manifest sets [options] vu0_ee_reads_flags = false.
 
 #include "runtime/vu/ps2_vu_isa.h"
 
@@ -1484,6 +1485,10 @@ int main(int argc, char **argv)
 
     std::vector<Image> images;
     std::string flagsMode = "auto";
+    // VU0's MAC/status flags are EE-visible (CFC2 vi16/vi17) after a program ends, so by default
+    // VU0 maintains them after every FMAC op. A game whose EE code never reads them sets
+    // [options] vu0_ee_reads_flags = false: VU0 then computes them only where VU0 code reads them.
+    bool vu0EeReadsFlags = true;
     std::map<std::string, std::vector<uint8_t>> fileCache;
     // --elf <path>: the file "elf" segments are read from (overrides the manifest's paths).
     std::string elfOverride;
@@ -1494,7 +1499,10 @@ int main(int argc, char **argv)
     {
         const auto data = toml::parse(manifestPath);
         if (data.contains("options"))
+        {
             flagsMode = toml::find_or<std::string>(data.at("options"), "flags", "auto");
+            vu0EeReadsFlags = toml::find_or<bool>(data.at("options"), "vu0_ee_reads_flags", true);
+        }
         for (const auto &entry : toml::find<toml::array>(data, "image"))
         {
             Image img;
@@ -1620,8 +1628,9 @@ int main(int argc, char **argv)
     {
         const Image &img = *region.image;
         const bool exactAll = flagsMode == "exact";
-        // VU0's MAC/status/clip are visible to the EE afterwards (CFC2), so VU0 keeps them exact.
-        const bool status = exactAll || statusLive[img.unit & 1] || img.unit == 0;
+        // VU0's MAC/status/clip are visible to the EE afterwards (CFC2), so VU0 keeps them exact
+        // unless the manifest says the EE never reads them.
+        const bool status = exactAll || statusLive[img.unit & 1] || (img.unit == 0 && vu0EeReadsFlags);
         const bool mac = status || macAll[img.unit & 1];
         std::string ignored;
         Generator gen(img, region.entry, status, mac, ignored);
