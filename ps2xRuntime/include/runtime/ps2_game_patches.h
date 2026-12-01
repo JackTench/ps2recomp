@@ -26,6 +26,7 @@
 #include "ps2_runtime.h"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 
 namespace ps2patch
@@ -74,6 +75,19 @@ namespace ps2patch
         if (GuestFunction fn = original(address))
             fn(rdram, ctx, runtime);
     }
+
+    // Work to do once a hooked function has returned to its caller.
+    using AfterReturn = std::function<void(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)>;
+
+    // Like callOriginal, then runs `after` when the original has really returned. Code placed
+    // after callOriginal is not enough when it must see the call finished: the guest can be
+    // suspended inside the call (every guest call is an EE scheduler safe point: the host stack
+    // unwinds and the dispatcher resumes the function later, maybe after other guest threads
+    // ran), and callOriginal then comes back early. The return address is pointed at a
+    // trampoline registered for the hooked function, so `after` runs at the real return either
+    // way (right away when the call did not suspend). Pending calls are matched by the guest
+    // stack pointer, so different guest threads cannot mix them up.
+    void callOriginalThen(uint32_t address, uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, AfterReturn after);
 
     struct Patch
     {

@@ -1,4 +1,5 @@
 #include "runtime/ps2_game_patches.h"
+#include "ps2_runtime_macros.h"
 
 #include <algorithm>
 #include <cctype>
@@ -84,6 +85,46 @@ namespace ps2patch
             static std::map<uint32_t, GuestFunction> map;
             return map;
         }
+
+        // Return trampolines for callOriginalThen: one free function-table slot per hooked
+        // function (a word inside it that is no call target or resume point).
+        std::map<uint32_t, uint32_t> &returnSlots()
+        {
+            static std::map<uint32_t, uint32_t> map;
+            return map;
+        }
+
+        struct PendingReturn
+        {
+            uint32_t returnAddress = 0u;
+            AfterReturn after;
+        };
+
+        std::mutex g_pendingLock;
+        std::map<uint32_t, PendingReturn> g_pending; // by guest $sp at the call
+
+        void returnTrampoline(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            const uint32_t sp = GPR_U32(ctx, 29);
+            PendingReturn pending;
+            {
+                std::lock_guard<std::mutex> lock(g_pendingLock);
+                const auto it = g_pending.find(sp);
+                if (it == g_pending.end())
+                {
+                    std::cerr << "[patches] return trampoline at 0x" << std::hex << ctx->pc << " with no pending call for sp 0x" << sp
+                              << std::dec << std::endl;
+                    ctx->pc = 0u;
+                    return;
+                }
+                pending = std::move(it->second);
+                g_pending.erase(it);
+            }
+            SET_GPR_U32(ctx, 31, pending.returnAddress);
+            ctx->pc = pending.returnAddress;
+            if (pending.after)
+                pending.after(rdram, ctx, runtime);
+        }
     }
 
     bool Settings::has(const std::string &key) const
@@ -167,8 +208,45 @@ namespace ps2patch
         }
         auto &map = originals();
         if (!map.count(address)) // a second hook on the same function chains to the first one's original
+        {
             map[address] = m_runtime.lookupFunction(address);
+            for (uint32_t slot = address + 4u; slot < address + 64u; slot += 4u)
+            {
+                if (!m_runtime.hasFunction(slot) && m_runtime.registerFunction(slot, returnTrampoline))
+                {
+                    returnSlots()[address] = slot;
+                    break;
+                }
+            }
+        }
         return replace(address, fn);
+    }
+
+    void callOriginalThen(uint32_t address, uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, AfterReturn after)
+    {
+        const auto slotIt = returnSlots().find(address);
+        GuestFunction fn = original(address);
+        if (!fn)
+            return;
+        if (slotIt == returnSlots().end())
+        {
+            // No trampoline slot: best effort, as callOriginal.
+            fn(rdram, ctx, runtime);
+            if (after)
+                after(rdram, ctx, runtime);
+            return;
+        }
+        const uint32_t slot = slotIt->second;
+        const uint32_t sp = GPR_U32(ctx, 29);
+        const uint32_t returnAddress = GPR_U32(ctx, 31);
+        {
+            std::lock_guard<std::mutex> lock(g_pendingLock);
+            g_pending[sp] = PendingReturn{returnAddress, std::move(after)};
+        }
+        SET_GPR_U32(ctx, 31, slot);
+        fn(rdram, ctx, runtime);
+        if (ctx->pc == slot) // returned without suspending: finish here, no detour through the dispatcher
+            returnTrampoline(rdram, ctx, runtime);
     }
 
     GuestFunction original(uint32_t address)
