@@ -151,14 +151,20 @@ uint tableEntry(uint index)
     return (index & 1u) != 0u ? (word >> 16u) : (word & 0xFFFFu);
 }
 
+// log2 of kLayoutPageW / kLayoutPageH / kLayoutPpb: every page dimension is a power of two, and
+// integer division is a long instruction sequence on GPUs.
+const uint kLayoutPageWShift[8] = uint[8](6u, 6u, 6u, 6u, 6u, 6u, 7u, 7u);
+const uint kLayoutPageHShift[8] = uint[8](5u, 5u, 6u, 6u, 6u, 6u, 6u, 7u);
+const uint kLayoutPpbShift[8] = uint[8](6u, 6u, 7u, 7u, 7u, 7u, 8u, 9u);
+
 // GSMem::PixelStorageTraits<psm>::Read/Write addressing: byte address and bit shift of pixel (x, y).
 uint pixelBits(Format f, uint block, uint bw, uint x, uint y)
 {
-    const uint pageW = kLayoutPageW[f.pageLayout];
-    const uint pageH = kLayoutPageH[f.pageLayout];
-    const uint page = block / 32u + (y / pageH) * ((bw * 64u) / pageW) + x / pageW;
-    const uint pixel = page * (pageW * pageH) + (block % 32u) * kLayoutPpb[f.pageLayout] +
-                       tableEntry(kLayoutOffset[f.pageLayout] + (y % pageH) * pageW + (x % pageW));
+    const uint ws = kLayoutPageWShift[f.pageLayout];
+    const uint hs = kLayoutPageHShift[f.pageLayout];
+    const uint page = (block >> 5u) + (y >> hs) * ((bw << 6u) >> ws) + (x >> ws);
+    const uint pixel = (page << (ws + hs)) + ((block & 31u) << kLayoutPpbShift[f.pageLayout]) +
+                       tableEntry(kLayoutOffset[f.pageLayout] + ((y & ((1u << hs) - 1u)) << ws) + (x & ((1u << ws) - 1u)));
     return pixel * f.unpackedBits + f.bitOffset;
 }
 
@@ -169,22 +175,38 @@ uint byteAddress(Format f, uint bits)
 
 // A texel word as the current primitive sees it: from the feedback snapshot, from the version of its
 // page that was current when the primitive was queued, or from local memory.
+// The word where page `page` lives for primitives of epoch g_epoch: its first version with
+// epochEnd >= g_epoch, or local memory. Kept for the last page and epoch looked up: bilinear taps
+// and consecutive primitives of a tile nearly always ask again.
+uint g_versionPage = 0xFFFFFFFFu, g_versionEpoch = 0u, g_versionBase = 0u;
+uint versionBaseWord(uint page)
+{
+    if (page == g_versionPage && g_epoch == g_versionEpoch)
+        return g_versionBase;
+    uint base = page * 2048u;
+    const uint first = versions[pc.versionBase + page * 2u];
+    const uint count = versions[pc.versionBase + page * 2u + 1u];
+    for (uint i = 0u; i < count; ++i)
+    {
+        const uint entry = pc.versionBase + 1024u + (first + i) * 2u;
+        if (versions[entry] >= g_epoch)
+        {
+            base = kVersionWords + versions[entry + 1u] * 2048u;
+            break;
+        }
+    }
+    g_versionPage = page;
+    g_versionEpoch = g_epoch;
+    g_versionBase = base;
+    return base;
+}
+
 uint texelWord(uint addr, bool fromSnapshot)
 {
     if (fromSnapshot)
         return snapshot[addr >> 2u];
     if (g_versioned)
-    {
-        const uint page = addr >> 13u;
-        const uint first = versions[pc.versionBase + page * 2u];
-        const uint count = versions[pc.versionBase + page * 2u + 1u];
-        for (uint i = 0u; i < count; ++i)
-        {
-            const uint entry = pc.versionBase + 1024u + (first + i) * 2u;
-            if (versions[entry] >= g_epoch)
-                return vram[kVersionWords + versions[entry + 1u] * 2048u + ((addr & 8191u) >> 2u)];
-        }
-    }
+        return vram[versionBaseWord(addr >> 13u) + ((addr & 8191u) >> 2u)];
     return vram[addr >> 2u];
 }
 
@@ -495,6 +517,76 @@ void writeTarget(uint psm, uint addr, uint value)
     }
 }
 
+// The tile's pixel words in registers: a segment draws one frame and one depth buffer (the host
+// cuts it when the target changes), and none of its primitives samples what it draws (cut, or a
+// snapshot), so each thread keeps its pixel's frame and depth values from the first access to the
+// end of the tile and writes back only what changed. Values are as readTarget returns them.
+bool is16Target(uint psm) { return psm == PSM_CT16 || psm == PSM_CT16S || psm == PSM_Z16 || psm == PSM_Z16S; }
+uint g_frameValue = 0u, g_frameAddr = 0u, g_frameFlags = 0u; // 1: value known, 2: changed
+uint g_depthValue = 0u, g_depthAddr = 0u, g_depthFlags = 0u;
+uint g_fpsm = 0u, g_zpsm = 0u;
+
+uint targetValue(uint psm, uint value)
+{
+    if (is16Target(psm))
+        return value & 0xFFFFu;
+    if (psm == PSM_CT24 || psm == PSM_Z24)
+        return value & 0x00FFFFFFu;
+    return value;
+}
+
+uint frameRead(State st, uint x, uint y)
+{
+    if ((g_frameFlags & 1u) == 0u)
+    {
+        g_frameValue = readTarget(st.fpsm, st.fbp, st.fbw, x, y, g_frameAddr);
+        g_frameFlags |= 1u;
+    }
+    return g_frameValue;
+}
+
+void frameWrite(State st, uint x, uint y, uint value)
+{
+    if ((g_frameFlags & 1u) == 0u)
+    {
+        const Format f = formatOf(st.fpsm);
+        g_frameAddr = byteAddress(f, pixelBits(f, st.fbp, st.fbw, x, y));
+    }
+    g_frameValue = targetValue(st.fpsm, value);
+    g_frameFlags = 3u;
+    g_fpsm = st.fpsm;
+}
+
+uint depthRead(State st, uint x, uint y)
+{
+    if ((g_depthFlags & 1u) == 0u)
+    {
+        g_depthValue = readTarget(st.zpsm, st.zbp, st.fbw, x, y, g_depthAddr);
+        g_depthFlags |= 1u;
+    }
+    return g_depthValue;
+}
+
+void depthWrite(State st, uint x, uint y, uint value)
+{
+    if ((g_depthFlags & 1u) == 0u)
+    {
+        const Format f = formatOf(st.zpsm);
+        g_depthAddr = byteAddress(f, pixelBits(f, st.zbp, st.fbw, x, y));
+    }
+    g_depthValue = targetValue(st.zpsm, value);
+    g_depthFlags = 3u;
+    g_zpsm = st.zpsm;
+}
+
+void writeBackTargets()
+{
+    if ((g_frameFlags & 2u) != 0u)
+        writeTarget(g_fpsm, g_frameAddr, g_frameValue);
+    if ((g_depthFlags & 2u) != 0u)
+        writeTarget(g_zpsm, g_depthAddr, g_depthValue);
+}
+
 uint pickRGB(uint sel, uint cs, uint cd)
 {
     return sel == 0u ? cs : (sel == 1u ? cd : 0u);
@@ -544,12 +636,10 @@ void writePixel(State st, int x, int y, uint z, uvec4 c, uint fog)
     const bool frmw = dateNeedsRead || (writesFramebuffer && (st.fbmsk != 0u || abe || preserveDestinationAlpha));
     const bool frame16 = is16(st.fpsm);
 
-    uint raw = 0u, fbrgba = 0u, frameAddr = 0u;
-    bool haveFrameAddr = false;
+    uint raw = 0u, fbrgba = 0u;
     if (frmw)
     {
-        raw = readTarget(st.fpsm, st.fbp, st.fbw, uint(x), uint(y), frameAddr);
-        haveFrameAddr = true;
+        raw = frameRead(st, uint(x), uint(y));
         fbrgba = raw;
         if (frame16)
             fbrgba = rgba5551To8888(fbrgba);
@@ -566,14 +656,11 @@ void writePixel(State st, int x, int y, uint z, uvec4 c, uint fog)
             return;
     }
 
-    uint depthAddr = 0u;
-    bool haveDepthAddr = false;
     if (ztest == 0u)
         return;
     if (ztest >= 2u)
     {
-        const uint stored = readTarget(st.zpsm, st.zbp, st.fbw, uint(x), uint(y), depthAddr);
-        haveDepthAddr = true;
+        const uint stored = depthRead(st, uint(x), uint(y));
         if (ztest == 2u ? !(z >= stored) : !(z > stored))
             return;
     }
@@ -603,22 +690,12 @@ void writePixel(State st, int x, int y, uint z, uvec4 c, uint fog)
         if (frame16)
             pixel = rgba8888To5551(pixel);
         dbgRecord(uvec4(5u, raw, pixel, z));
-        if (!haveFrameAddr)
-        {
-            const Format f = formatOf(st.fpsm);
-            frameAddr = byteAddress(f, pixelBits(f, st.fbp, st.fbw, uint(x), uint(y)));
-        }
-        writeTarget(st.fpsm, frameAddr, pixel);
+        frameWrite(st, uint(x), uint(y), pixel);
     }
 
     if (writeDepth && (st.flags & F_ZMASK) == 0u)
     {
-        if (!haveDepthAddr)
-        {
-            const Format f = formatOf(st.zpsm);
-            depthAddr = byteAddress(f, pixelBits(f, st.zbp, st.fbw, uint(x), uint(y)));
-        }
-        writeTarget(st.zpsm, depthAddr, z);
+        depthWrite(st, uint(x), uint(y), z);
     }
 }
 
@@ -881,5 +958,6 @@ void main()
         }
         writePixel(st, x, y, f.z, f.c, f.fog);
     }
+    writeBackTargets();
 }
 #endif

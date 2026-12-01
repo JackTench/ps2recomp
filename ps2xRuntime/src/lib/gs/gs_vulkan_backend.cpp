@@ -156,6 +156,9 @@ GSVulkanBackend::Slot &GSVulkanBackend::openSlot()
     if (m_gpuTiming)
     {
         vkCmdResetQueryPool(slot.cmd, m_queryPool, static_cast<uint32_t>(&slot - m_slots) * kSlotQueries, kSlotQueries);
+        // The last two queries of the range: when the slot started and finished on the GPU.
+        vkCmdWriteTimestamp(slot.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, m_queryPool,
+                            static_cast<uint32_t>(&slot - m_slots) * kSlotQueries + kSlotQueries - 2u);
         slot.queries = 0;
         slot.segmentSizes.clear();
     }
@@ -167,6 +170,9 @@ void GSVulkanBackend::submitOpen()
 {
     if (!m_open)
         return;
+    if (m_gpuTiming)
+        vkCmdWriteTimestamp(m_open->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_queryPool,
+                            static_cast<uint32_t>(m_open - m_slots) * kSlotQueries + kSlotQueries - 1u);
     vkEndCommandBuffer(m_open->cmd);
     submitSlot(*m_open);
     m_open = nullptr;
@@ -201,7 +207,7 @@ void GSVulkanBackend::writeTimestamp(Slot &slot)
 {
     if (!m_gpuTiming)
         return;
-    if (slot.queries + 1u > kSlotQueries)
+    if (slot.queries + 1u > kSlotQueries - 2u)
     {
         slot.queries = kSlotQueries + 1u; // overflowed: this slot's segments go untimed
         return;
@@ -213,6 +219,18 @@ void GSVulkanBackend::writeTimestamp(Slot &slot)
 
 void GSVulkanBackend::collectTimestamps(Slot &slot)
 {
+    {
+        uint64_t se[2];
+        if (vkGetQueryPoolResults(m_vk.device, m_queryPool, static_cast<uint32_t>(&slot - m_slots) * kSlotQueries + kSlotQueries - 2u, 2u,
+                                  sizeof(se), se, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+        {
+            auto ns = [&](uint64_t a, uint64_t b) { return static_cast<double>((b - a) & m_timestampMask) * m_timestampNs; };
+            m_gpuTime.slotBusyNs += ns(se[0], se[1]);
+            if (m_lastSlotFinish != 0u && ((se[0] - m_lastSlotFinish) & m_timestampMask) < (m_timestampMask >> 1))
+                m_gpuTime.slotIdleNs += ns(m_lastSlotFinish, se[0]);
+            m_lastSlotFinish = se[1];
+        }
+    }
     if (slot.queries == 0u)
         return;
     if (slot.queries > kSlotQueries)
@@ -293,6 +311,10 @@ GSVulkanBackend::GSVulkanBackend()
     const char *merge = std::getenv("PS2X_GS_MERGE");
     m_gpuMerge = !(merge && merge[0] == '0');
     m_binCounts.resize(kMaxTiles);
+    // PS2X_GS_TEXFAST=<pages>: textures spanning at most this many pages take every page any
+    // primitive can reach instead of per-primitive texel bounds (0 = always per primitive).
+    if (const char *t = std::getenv("PS2X_GS_TEXFAST"))
+        m_texFastPages = static_cast<uint32_t>(std::atoi(t));
 }
 
 GSVulkanBackend::~GSVulkanBackend()
@@ -914,20 +936,107 @@ GSVulkanBackend::PageSet GSVulkanBackend::transferReadPages() const
 
 // --- primitive setup (mirrors GSCpuBackend::DrawTriangle / DrawSprite) -------------------------
 
+const GSVulkanBackend::StateInfo &GSVulkanBackend::stateInfo(const GSDrawState &state)
+{
+    StateInfo &si = m_stateInfo;
+    if (si.valid && std::memcmp(&si.key, &state, sizeof(state)) == 0)
+        return si;
+    si.valid = true;
+    std::memcpy(&si.key, &state, sizeof(state));
+    const auto &ctx = state.context;
+    si.ztest = static_cast<uint32_t>((ctx.test >> 17) & 3u);
+    si.ofx = ctx.xyoffset.ofx >> 4;
+    si.ofy = ctx.xyoffset.ofy >> 4;
+    si.depthUsed = si.ztest >= 2u || !ctx.zbuf.zmask;
+
+    GpuState &st = si.st;
+    std::memset(&st, 0, sizeof(st));
+    st.fbp = GSInternal::framePageBaseToBlock(ctx.frame.fbp);
+    st.fbw = std::max<uint32_t>(ctx.frame.fbw, 1u);
+    st.fpsm = ctx.frame.psm;
+    st.zbp = GSInternal::framePageBaseToBlock(ctx.zbuf.zbp);
+    st.zpsm = ctx.zbuf.psm;
+    st.flags = (state.prim.tme ? F_TME : 0u) | (state.prim.fst ? F_FST : 0u) | (state.prim.iip ? F_IIP : 0u) |
+               (state.prim.fge ? F_FGE : 0u) | (state.prim.abe ? F_ABE : 0u) | (state.pabe ? F_PABE : 0u) |
+               (state.linearFilter ? F_LINEAR : 0u) | (ctx.zbuf.zmask ? F_ZMASK : 0u) |
+               (((ctx.fba & 1ull) != 0ull && ctx.frame.psm != GS_PSM_CT24) ? F_FBA : 0u);
+    st.test = static_cast<uint32_t>(ctx.test);
+    st.alpha = static_cast<uint32_t>(ctx.alpha & 0xFFu);
+    st.fix = static_cast<uint32_t>((ctx.alpha >> 32) & 0xFFu);
+    st.fbmsk = ctx.frame.fbmsk;
+    st.scissorX0 = ctx.scissor.x0;
+    st.scissorX1 = ctx.scissor.x1;
+    st.scissorY0 = ctx.scissor.y0;
+    st.scissorY1 = ctx.scissor.y1;
+    st.tbp0 = ctx.tex0.tbp0;
+    st.tbw = ctx.tex0.tbw;
+    st.tpsm = ctx.tex0.psm;
+    st.texW = state.textureWidth;
+    st.texH = state.textureHeight;
+    st.tcc = ctx.tex0.tcc;
+    st.tfx = ctx.tex0.tfx;
+    st.wrapU = static_cast<uint32_t>(ctx.clamp & 0x3u);
+    st.wrapV = static_cast<uint32_t>((ctx.clamp >> 2) & 0x3u);
+    st.minU = static_cast<uint32_t>((ctx.clamp >> 4) & 0x3FFu);
+    st.maxU = static_cast<uint32_t>((ctx.clamp >> 14) & 0x3FFu);
+    st.minV = static_cast<uint32_t>((ctx.clamp >> 24) & 0x3FFu);
+    st.maxV = static_cast<uint32_t>((ctx.clamp >> 34) & 0x3FFu);
+    st.ta0 = state.texa.ta0;
+    st.ta1 = state.texa.ta1;
+    st.aem = state.texa.aem ? 1u : 0u;
+    st.fogColor = static_cast<uint32_t>(state.fogR) | (static_cast<uint32_t>(state.fogG) << 8u) | (static_cast<uint32_t>(state.fogB) << 16u);
+    st.clut = 0xFFFFFFFFu;
+    st.clutSnap = 0xFFFFFFFFu;
+    st.clutMode = 0u;
+
+    si.formatFallback = Fallback::None;
+    if (!isTargetFormat(st.fpsm))
+        si.formatFallback = Fallback::FrameFormat;
+    else if (si.depthUsed && !isTargetFormat(st.zpsm))
+        si.formatFallback = Fallback::DepthFormat;
+    else if (state.prim.tme && !isTextureFormat(st.tpsm))
+        si.formatFallback = Fallback::TextureFormat;
+
+    // The texels any primitive can reach under the wrap modes (what buildPrimitive's per-primitive
+    // ranges come to with unbounded coordinates, so a superset of each of them).
+    si.texCached = false;
+    si.texPages.reset();
+    if (state.prim.tme && m_texFastPages > 0u)
+    {
+        auto range = [](uint32_t size, uint32_t mode, uint32_t rmin, uint32_t rmax, int &first, int &last)
+        {
+            const int full = std::max(static_cast<int>(size) - 1, 0);
+            first = 0;
+            last = full;
+            if (mode == 2u)
+            {
+                first = static_cast<int>(rmin);
+                last = static_cast<int>(std::max(rmin, rmax));
+            }
+            else if (mode == 3u)
+                last = static_cast<int>(rmin | rmax);
+        };
+        int u0, u1, v0, v1;
+        range(st.texW, st.wrapU, st.minU, st.maxU, u0, u1);
+        range(st.texH, st.wrapV, st.minV, st.maxV, v0, v1);
+        si.texPages = pagesForRect(st.tpsm, st.tbp0, st.tbw, std::min(u0, 2047), std::min(v0, 2047), std::min(u1, 2047), std::min(v1, 2047));
+        si.texCached = si.texPages.count() <= m_texFastPages;
+    }
+    return si;
+}
+
 bool GSVulkanBackend::buildPrimitive(const GSPrimitiveBatch &batch, GpuPrim &p, GpuState &st, PrimitivePages &pages, Fallback &fallback)
 {
     const GSDrawState &state = batch.state;
     const auto &ctx = state.context;
     fallback = Fallback::None;
-    std::memset(&p, 0, sizeof(p));
-    std::memset(&st, 0, sizeof(st));
-
-    const uint32_t ztest = static_cast<uint32_t>((ctx.test >> 17) & 3u);
-    if (ztest == 0u)
+    const StateInfo &si = stateInfo(state);
+    if (si.ztest == 0u)
         return false; // ZTST NEVER: nothing is written
+    std::memset(&p, 0, sizeof(p));
 
-    const int ofx = ctx.xyoffset.ofx >> 4;
-    const int ofy = ctx.xyoffset.ofy >> 4;
+    const int ofx = si.ofx;
+    const int ofy = si.ofy;
     const GSVertex &v0 = batch.vertices[0];
     const GSVertex &v1 = batch.vertices[1];
     const GSVertex &v2 = batch.vertices[2];
@@ -1038,52 +1147,23 @@ bool GSVulkanBackend::buildPrimitive(const GSPrimitiveBatch &batch, GpuPrim &p, 
     p.rgba2 = packRgba(v2);
     p.fog = static_cast<uint32_t>(v0.fog) | (static_cast<uint32_t>(v1.fog) << 8u) | (static_cast<uint32_t>(v2.fog) << 16u);
 
-    // State
-    st.fbp = GSInternal::framePageBaseToBlock(ctx.frame.fbp);
-    st.fbw = std::max<uint32_t>(ctx.frame.fbw, 1u);
-    st.fpsm = ctx.frame.psm;
-    st.zbp = GSInternal::framePageBaseToBlock(ctx.zbuf.zbp);
-    st.zpsm = ctx.zbuf.psm;
-    st.flags = (state.prim.tme ? F_TME : 0u) | (state.prim.fst ? F_FST : 0u) | (state.prim.iip ? F_IIP : 0u) |
-               (state.prim.fge ? F_FGE : 0u) | (state.prim.abe ? F_ABE : 0u) | (state.pabe ? F_PABE : 0u) |
-               (state.linearFilter ? F_LINEAR : 0u) | (ctx.zbuf.zmask ? F_ZMASK : 0u) |
-               (((ctx.fba & 1ull) != 0ull && ctx.frame.psm != GS_PSM_CT24) ? F_FBA : 0u);
-    st.test = static_cast<uint32_t>(ctx.test);
-    st.alpha = static_cast<uint32_t>(ctx.alpha & 0xFFu);
-    st.fix = static_cast<uint32_t>((ctx.alpha >> 32) & 0xFFu);
-    st.fbmsk = ctx.frame.fbmsk;
-    st.scissorX0 = ctx.scissor.x0;
-    st.scissorX1 = ctx.scissor.x1;
-    st.scissorY0 = ctx.scissor.y0;
-    st.scissorY1 = ctx.scissor.y1;
-    st.tbp0 = ctx.tex0.tbp0;
-    st.tbw = ctx.tex0.tbw;
-    st.tpsm = ctx.tex0.psm;
-    st.texW = state.textureWidth;
-    st.texH = state.textureHeight;
-    st.tcc = ctx.tex0.tcc;
-    st.tfx = ctx.tex0.tfx;
-    st.wrapU = static_cast<uint32_t>(ctx.clamp & 0x3u);
-    st.wrapV = static_cast<uint32_t>((ctx.clamp >> 2) & 0x3u);
-    st.minU = static_cast<uint32_t>((ctx.clamp >> 4) & 0x3FFu);
-    st.maxU = static_cast<uint32_t>((ctx.clamp >> 14) & 0x3FFu);
-    st.minV = static_cast<uint32_t>((ctx.clamp >> 24) & 0x3FFu);
-    st.maxV = static_cast<uint32_t>((ctx.clamp >> 34) & 0x3FFu);
-    st.ta0 = state.texa.ta0;
-    st.ta1 = state.texa.ta1;
-    st.aem = state.texa.aem ? 1u : 0u;
-    st.fogColor = static_cast<uint32_t>(state.fogR) | (static_cast<uint32_t>(state.fogG) << 8u) | (static_cast<uint32_t>(state.fogB) << 16u);
-    st.clut = 0xFFFFFFFFu;
-    st.clutSnap = 0xFFFFFFFFu;
-    st.clutMode = 0u;
+    st = si.st;
 
     // Pages
-    pages.depthUsed = ztest >= 2u || !ctx.zbuf.zmask;
+    pages.depthUsed = si.depthUsed;
     pages.target = Rect{p.minX, p.minY, p.maxX, p.maxY};
     pages.frame = pagesForRect(st.fpsm, st.fbp, st.fbw, p.minX, p.minY, p.maxX, p.maxY);
     if (pages.depthUsed)
         pages.depth = pagesForRect(st.zpsm, st.zbp, st.fbw, p.minX, p.minY, p.maxX, p.maxY);
-    if (state.prim.tme)
+    if (state.prim.tme && si.texCached && (si.texPages & (pages.frame | pages.depth)).none())
+    {
+        // A small texture apart from the target: every page any primitive of this state can reach
+        // (a superset of this primitive's, so only versioning is more conservative). The texel
+        // rectangles are only needed when texture and target share pages.
+        pages.texture = si.texPages;
+        ++m_texFastPrims;
+    }
+    else if (state.prim.tme)
     {
         // The texels this primitive can reach: the vertices' texel coordinates (texel-space values
         // interpolate within their range; with perspective that holds while every q has one sign),
@@ -1208,12 +1288,8 @@ bool GSVulkanBackend::buildPrimitive(const GSPrimitiveBatch &batch, GpuPrim &p, 
 
     if (fallback != Fallback::None)
         return true;
-    if (!isTargetFormat(st.fpsm))
-        fallback = Fallback::FrameFormat;
-    else if (pages.depthUsed && !isTargetFormat(st.zpsm))
-        fallback = Fallback::DepthFormat;
-    else if (state.prim.tme && !isTextureFormat(st.tpsm))
-        fallback = Fallback::TextureFormat;
+    if (si.formatFallback != Fallback::None)
+        fallback = si.formatFallback;
     else if (pages.depthUsed && (pages.frame & pages.depth).any())
     {
         if (blocksOverlap(st.fpsm, st.fbp, st.fbw, &pages.target, 1, st.zpsm, st.zbp, st.fbw, pages.target))
@@ -2030,7 +2106,7 @@ void GSVulkanBackend::reportStats()
               << m_flushes[0] << "," << m_flushes[1] << "," << m_flushes[2] << "," << m_flushes[3] << "," << m_flushes[4] << "," << m_flushes[5]
               << "," << m_flushes[6] << " gpuClutLoads=" << m_gpuClutLoads << " cpuClutSyncs=" << m_cpuClutSyncs
               << " mergeUploads=" << m_mergeUploads << " mergedPages=" << m_mergedPages
-              << " rescued[target,feedback]=" << m_rescued[0] << "," << m_rescued[1] << " snapshotPrims=" << m_snapshotPrims
+              << " rescued[target,feedback]=" << m_rescued[0] << "," << m_rescued[1] << " texFastPrims=" << m_texFastPrims << " snapshotPrims=" << m_snapshotPrims
               << " snapshotPages=" << m_snapshotPages << " pixelPrimitives=" << m_pixelPrimitives << " pixels=" << m_pixelsQueued << " versionedUploads=" << m_versionedUploads << " versionPages=" << m_versionPages;
     for (size_t i = 1; i < static_cast<size_t>(Fallback::Count); ++i)
         if (m_fallbacks[i] != 0u)
@@ -2065,6 +2141,8 @@ void GSVulkanBackend::reportStats()
                      wallMs, g.busyNs / 1e6, wallMs > 0 ? 100.0 * g.busyNs / 1e6 / wallMs : 0.0, g.idleNs / 1e6,
                      static_cast<unsigned long long>(g.segments), g.prepNs / 1e6, g.dispatchNs / 1e6, g.prepNs / 1e3 / segs,
                      g.dispatchNs / 1e3 / segs, static_cast<unsigned long long>(g.submits), static_cast<unsigned long long>(g.untimed));
+        std::fprintf(stderr, "[gs-vk gputime] slots: busy=%.0fms (%.0f%%) idle=%.0fms\n", g.slotBusyNs / 1e6,
+                     wallMs > 0 ? 100.0 * g.slotBusyNs / 1e6 / wallMs : 0.0, g.slotIdleNs / 1e6);
         static const char *names[6] = {"1", "2-4", "5-16", "17-64", "65-256", "257+"};
         for (int b = 0; b < 6; ++b)
             if (g.bucketSegments[b] != 0u)
@@ -2286,6 +2364,26 @@ void GSVulkanBackend::Sync(GSSyncReason reason)
 PresentationFrame GSVulkanBackend::Present(const GSPresentationRequest &request)
 {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    preparePresent();
+    return m_cpu.Present(request);
+}
+
+void GSVulkanBackend::ReportStats()
+{
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    reportStats();
+}
+
+void GSVulkanBackend::SnapshotForPresent(std::vector<uint8_t> &out)
+{
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    preparePresent();
+    out.resize(kMemorySize);
+    std::memcpy(out.data(), m_shadowBytes, kMemorySize);
+}
+
+void GSVulkanBackend::preparePresent()
+{
     cpuAccess(allPages(), {}, Access::Present);
     if (++m_presents % 600u == 0u)
         reportStats();
@@ -2308,7 +2406,6 @@ PresentationFrame GSVulkanBackend::Present(const GSPresentationRequest &request)
                 std::fclose(f);
             }
     }
-    return m_cpu.Present(request);
 }
 
 bool GSVulkanBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)

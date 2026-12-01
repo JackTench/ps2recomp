@@ -1,10 +1,13 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_stream.h"
+#include "runtime/gs/gs_replay.h"
 #include "runtime/vu/ps2_vu_stream.h"
 #include "runtime/gs/gs_cpu_backend.h"
+#include "runtime/gs/gs_vulkan_backend.h"
 #include "ps2_log.h"
 #include "runtime/ps2_memory.h"
 #include <atomic>
+#include <chrono>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -182,6 +185,8 @@ struct GSThreadState
     // Runs the backend's presentation for `request` and stores the frame for the presenter.
     static void present(GS &gs, const GSPresentationRequest &request);
     // GS::vsync with display registers captured by the caller (gsVsyncWithRegisters).
+    // Stores a converted frame for the presenter.
+    static void publish(GS &gs, PresentationFrame &&frame);
     static void vsyncWith(GS &gs, const uint64_t regs[8])
     {
         if (gs.m_thread)
@@ -238,8 +243,106 @@ struct GSThreadState
     }
 
     void execute(const Header &h, const uint8_t *payload)
+    // PS2X_GS_CAPTURE=<file>,<first vblank>,<vblanks>: writes the commands this worker runs from the
+    // first vblank on, after local memory and the frontend registers, for ps2x_gs_replay. Vblanks
+    // count Vsync records (one per EE vblank).
+    struct Capture
+    {
+        std::FILE *file = nullptr;
+        uint64_t first = 0, count = 0, seen = 0;
+        bool armed = false, active = false;
+    } capture = [] {
+        Capture c;
+        if (const char *v = std::getenv("PS2X_GS_CAPTURE"); v && *v)
+        {
+            const char *a = std::strchr(v, ','), *b = a ? std::strchr(a + 1, ',') : nullptr;
+            if (a && b && (c.file = std::fopen(std::string(v, a).c_str(), "wb")) != nullptr)
+            {
+                c.first = std::strtoull(a + 1, nullptr, 10);
+                c.count = std::strtoull(b + 1, nullptr, 10);
+                c.armed = true;
+            }
+            else
+                std::cerr << "[gs-capture] PS2X_GS_CAPTURE needs <file>,<first vblank>,<vblanks>" << std::endl;
+        }
+        return c;
+    }();
+
+    static constexpr uint32_t kCaptureMagic = 0x50435347u; // "GSCP"
+    static constexpr uint32_t kCaptureVersion = 1u;
+    static constexpr uint32_t kCaptureEnd = 0xFFFFFFFFu;
+
+    // The frontend state a capture starts from, in a fixed order (same binary layout on both sides).
+    template <typename Io>
+    static void stateIo(GS &gs, Io io)
+    {
+        io(gs.m_ctx, sizeof(gs.m_ctx));
+        io(&gs.m_prim, sizeof(gs.m_prim));
+        io(&gs.m_primRegister, sizeof(gs.m_primRegister));
+        io(&gs.m_prmodeRegister, sizeof(gs.m_prmodeRegister));
+        io(&gs.m_curR, 1); io(&gs.m_curG, 1); io(&gs.m_curB, 1); io(&gs.m_curA, 1);
+        io(&gs.m_curQ, sizeof(float)); io(&gs.m_curS, sizeof(float)); io(&gs.m_curT, sizeof(float));
+        io(&gs.m_curU, 2); io(&gs.m_curV, 2); io(&gs.m_curFog, 1);
+        io(&gs.m_fogR, 1); io(&gs.m_fogG, 1); io(&gs.m_fogB, 1);
+        io(&gs.m_prmodecont, sizeof(bool)); io(&gs.m_pabe, sizeof(bool));
+        io(&gs.m_scanmsk, 8); io(&gs.m_dimx, 8); io(&gs.m_dthe, 8); io(&gs.m_colclamp, 8);
+        io(&gs.m_texa, sizeof(gs.m_texa)); io(&gs.m_texclut, sizeof(gs.m_texclut));
+        io(&gs.m_bitbltbuf, sizeof(gs.m_bitbltbuf)); io(&gs.m_trxpos, sizeof(gs.m_trxpos));
+        io(&gs.m_trxreg, sizeof(gs.m_trxreg)); io(&gs.m_trxdir, sizeof(gs.m_trxdir));
+        io(gs.m_vtxQueue, sizeof(gs.m_vtxQueue)); io(&gs.m_vtxCount, sizeof(int)); io(&gs.m_vtxIndex, sizeof(int));
+        io(&gs.m_preferredDisplaySourceFrame, sizeof(gs.m_preferredDisplaySourceFrame));
+        io(&gs.m_preferredDisplayDestFbp, sizeof(uint32_t)); io(&gs.m_hasPreferredDisplaySource, sizeof(bool));
+    }
+
+    void captureRecord(const Header &h, const uint8_t *payload)
+    {
+        std::fwrite(&h, sizeof(h), 1, capture.file);
+        if (h.payloadBytes)
+            std::fwrite(payload, 1, h.payloadBytes, capture.file);
+    }
+
+    // At each vblank: starts or ends the capture; the Vsync record carries whether it latched a frame.
+    void captureVsync(const Header &h, const uint8_t *payload, bool latched)
+    {
+        ++capture.seen;
+        if (!capture.active && capture.seen == capture.first)
+        {
+            std::vector<uint8_t> vram;
+            {
+                std::lock_guard<std::recursive_mutex> lock(gs.m_stateMutex);
+                gs.m_backend->Flush();
+                gs.m_backend->SnapshotVram(vram);
+            }
+            const uint32_t head[3] = {kCaptureMagic, kCaptureVersion, static_cast<uint32_t>(vram.size())};
+            std::fwrite(head, sizeof(head), 1, capture.file);
+            std::fwrite(vram.data(), 1, vram.size(), capture.file);
+            stateIo(gs, [&](void *p, size_t n) { std::fwrite(p, 1, n, capture.file); });
+            capture.active = true;
+            std::cerr << "[gs-capture] started at vblank " << capture.seen << std::endl;
+        }
+        if (!capture.active)
+            return;
+        Header marked = h;
+        marked.args[0] = latched ? 1u : 0u;
+        captureRecord(marked, payload);
+        if (capture.seen >= capture.first + capture.count)
+        {
+            Header end{};
+            end.cmd = kCaptureEnd;
+            std::fwrite(&end, sizeof(end), 1, capture.file);
+            std::fclose(capture.file);
+            capture = {};
+            std::cerr << "[gs-capture] done" << std::endl;
+        }
+    }
+
+    // Runs a capture (see PS2X_GS_CAPTURE) through `gs` on this thread: definition below.
+    static int replay(GS &gs, const char *path, int reps);
+
     {
         switch (static_cast<Cmd>(h.cmd))
+        if (capture.active && static_cast<Cmd>(h.cmd) != Cmd::Vsync)
+            captureRecord(h, payload);
         {
         case Cmd::Gif:
             gs.processGIFPacket(payload, h.payloadBytes);
@@ -263,8 +366,11 @@ struct GSThreadState
         {
             // PS2X_GS_VRAMHASH: every vblank, so presents (and the backend's hashes) follow the stream.
             static const bool everyVsync = [] { const char *h = std::getenv("PS2X_GS_VRAMHASH"); return h && *h && *h != '0'; }();
-            if (latchRequested.exchange(false, std::memory_order_acq_rel) || everyVsync)
-                latch(payload);
+            const bool latched = latchRequested.exchange(false, std::memory_order_acq_rel) || everyVsync;
+            if (capture.armed)
+                captureVsync(h, payload, latched);
+            if (latched)
+                latch(gs, payload);
             break;
         }
         case Cmd::Wrap:
@@ -273,7 +379,7 @@ struct GSThreadState
     }
 
     // A frame for the presenter, as the GS memory stands at this vblank.
-    void latch(const uint8_t *payload)
+    static void latch(GS &gs, const uint8_t *payload)
     {
         uint64_t regs[8];
         std::memcpy(regs, payload, sizeof(regs));
@@ -833,8 +939,188 @@ void GS::latchHostPresentationFrame()
 }
 
 void GSThreadState::present(GS &gs, const GSPresentationRequest &request)
+int GSThreadState::replay(GS &gs, const char *path, int reps)
+{
+    std::FILE *f = std::fopen(path, "rb");
+    if (!f)
+    {
+        std::cerr << "[gs-replay] cannot open " << path << std::endl;
+        return 1;
+    }
+    std::vector<uint8_t> file;
+    {
+        std::fseek(f, 0, SEEK_END);
+        file.resize(static_cast<size_t>(std::ftell(f)));
+        std::fseek(f, 0, SEEK_SET);
+        const size_t got = std::fread(file.data(), 1, file.size(), f);
+        std::fclose(f);
+        if (got != file.size() || file.size() < 12u)
+            return 1;
+    }
+    uint32_t head[3];
+    std::memcpy(head, file.data(), sizeof(head));
+    if (head[0] != kCaptureMagic || head[1] != kCaptureVersion || head[2] != gs.m_localMemorySize)
+    {
+        std::cerr << "[gs-replay] not a capture of this format" << std::endl;
+        return 1;
+    }
+    const uint8_t *vram = file.data() + sizeof(head);
+    const size_t stateAt = sizeof(head) + head[2];
+    size_t recordsAt = stateAt;
+    stateIo(gs, [&](void *, size_t n) { recordsAt += n; });
+
+    t_onGsWorker = true; // as on the GS thread: EE-visible registers were applied by the producer
+    std::fesetround(FE_TONEAREST);
+    for (int rep = 0; rep < reps; ++rep)
+    {
+        size_t at = stateAt;
+        stateIo(gs, [&](void *p, size_t n) { std::memcpy(p, file.data() + at, n); at += n; });
+        std::memcpy(gs.m_localMemoryStorage, vram, head[2]);
+        gs.m_backend->Initialize(gs.m_localMemoryStorage, gs.m_localMemorySize);
+
+        uint64_t records = 0, vblanks = 0, presents = 0, bytes = 0;
+        const auto start = std::chrono::steady_clock::now();
+        for (at = recordsAt; at + sizeof(Header) <= file.size();)
+        {
+            Header h;
+            std::memcpy(&h, file.data() + at, sizeof(h));
+            if (h.cmd == kCaptureEnd)
+                break;
+            const uint8_t *payload = file.data() + at + sizeof(h);
+            at += sizeof(h) + h.payloadBytes;
+            ++records;
+            bytes += h.payloadBytes;
+            switch (static_cast<Cmd>(h.cmd))
+            {
+            case Cmd::Gif:
+                gs.processGIFPacket(payload, h.payloadBytes);
+                break;
+            case Cmd::NativePacked:
+                gs.processNativePackedGIFPacket(payload, h.payloadBytes);
+                break;
+            case Cmd::Image:
+                gs.uploadImageNative(h.args[0], h.args[1], h.args[2], h.args[3], payload, h.payloadBytes);
+                break;
+            case Cmd::Register:
+                gs.writeRegister(static_cast<uint8_t>(h.args[0]), h.args[1]);
+                break;
+            case Cmd::ClearContext:
+                gs.clearFramebufferContext(static_cast<uint32_t>(h.args[0]), static_cast<uint32_t>(h.args[1]));
+                break;
+            case Cmd::ClearActive:
+                gs.clearActiveFramebuffer(static_cast<uint32_t>(h.args[0]));
+                break;
+            case Cmd::Vsync:
+                ++vblanks;
+                if (h.args[0])
+                {
+                    ++presents;
+                    latch(gs, payload);
+                }
+                break;
+            case Cmd::Wrap:
+                break;
+            }
+        }
+        {
+            std::lock_guard<std::recursive_mutex> lock(gs.m_stateMutex);
+            gs.m_backend->Flush();
+            gs.m_backend->Sync(GSSyncReason::Presentation);
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        if (auto *vk = dynamic_cast<GSVulkanBackend *>(gs.m_backend.get()))
+            vk->ReportStats();
+        std::vector<uint8_t> end;
+        gs.m_backend->SnapshotVram(end);
+        uint64_t hash = 0xcbf29ce484222325ull;
+        for (size_t i = 0; i + 8u <= end.size(); i += 8u)
+        {
+            uint64_t w;
+            std::memcpy(&w, end.data() + i, 8u);
+            hash = (hash ^ w) * 0x100000001b3ull;
+        }
+        std::printf("[gs-replay] run %d: %.1f ms, %llu records, %.1f MB, %llu vblanks, %llu presents, %.3f ms/vblank, final vram %016llx\n",
+                    rep, ms, static_cast<unsigned long long>(records), static_cast<double>(bytes) / 1e6,
+                    static_cast<unsigned long long>(vblanks), static_cast<unsigned long long>(presents),
+                    vblanks ? ms / static_cast<double>(vblanks) : 0.0, static_cast<unsigned long long>(hash));
+        std::fflush(stdout);
+    }
+    t_onGsWorker = false;
+    return 0;
+}
+
+int ps2gsReplay(GS &gs, const char *path, int reps)
+{
+    return GSThreadState::replay(gs, path, reps);
+}
+
+namespace
+{
+    // Display conversion off the GS thread: the GS thread takes a snapshot of local memory in stream
+    // order (GSVulkanBackend::SnapshotForPresent) and this worker converts it and publishes the frame.
+    // A snapshot still waiting when the next one arrives is replaced (the presenter only shows the
+    // newest frame). PS2X_GS_PRESENT_THREAD=0 converts on the GS thread.
+    struct PresentWorker
+    {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool pending = false;
+        GS *gs = nullptr;
+        GSPresentationRequest request{};
+        std::vector<uint8_t> next, spare;
+
+        static PresentWorker *get()
+        {
+            static PresentWorker *worker = [] {
+                const char *v = std::getenv("PS2X_GS_PRESENT_THREAD");
+                if (v && v[0] == '0')
+                    return static_cast<PresentWorker *>(nullptr);
+                auto *w = new PresentWorker(); // lives for the process
+                std::thread([w] { w->run(); }).detach();
+                return w;
+            }();
+            return worker;
+        }
+
+        std::vector<uint8_t> takeBuffer()
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            return std::move(spare);
+        }
+
+        void post(GS &owner, const GSPresentationRequest &r, std::vector<uint8_t> &&vram)
+        {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                next.swap(vram);
+                request = r;
+                gs = &owner;
+                pending = true;
+                if (spare.empty())
+                    spare.swap(vram); // the replaced snapshot's buffer, if one was waiting
+            }
+            cv.notify_one();
+        }
+
+        void run();
+    };
+}
+
 {
     PresentationFrame frame{};
+    if (PresentWorker *worker = PresentWorker::get())
+    {
+        std::lock_guard<std::mutex> backendLock(gs.m_backendLifetimeMutex);
+        if (auto *vk = dynamic_cast<GSVulkanBackend *>(gs.m_backend.get()))
+        {
+            vk->Flush();
+            vk->Sync(GSSyncReason::Presentation);
+            std::vector<uint8_t> vram = worker->takeBuffer();
+            vk->SnapshotForPresent(vram);
+            worker->post(gs, request, std::move(vram));
+            return;
+        }
+    }
     {
         std::lock_guard<std::mutex> backendLock(gs.m_backendLifetimeMutex);
         if (gs.m_backend)
@@ -845,7 +1131,36 @@ void GSThreadState::present(GS &gs, const GSPresentationRequest &request)
         }
     }
 
+    publish(gs, std::move(frame));
+}
     const bool hasFrame = static_cast<bool>(frame);
+void PresentWorker::run()
+{
+    ThreadNaming::SetCurrentThreadName("GSPresent");
+    GSCpuBackend converter;
+    std::vector<uint8_t> work;
+    for (;;)
+    {
+        GSPresentationRequest r;
+        GS *owner;
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            cv.wait(lock, [&] { return pending; });
+            work.swap(next);
+            r = request;
+            owner = gs;
+            pending = false;
+        }
+        converter.Initialize(work.data(), static_cast<uint32_t>(work.size()));
+        GSThreadState::publish(*owner, converter.PresentFromLocalMemory(r));
+        std::lock_guard<std::mutex> lock(mutex);
+        if (spare.empty())
+            spare.swap(work);
+    }
+}
+
+void GSThreadState::publish(GS &gs, PresentationFrame &&frame)
+{
     const uint32_t displayFbp = frame.displayFbp;
     const uint32_t sourceFbp = frame.sourceFbp;
     const uint32_t width = frame.width;
@@ -862,7 +1177,7 @@ void GSThreadState::present(GS &gs, const GSPresentationRequest &request)
         gs.m_hasHostPresentationFrame = hasFrame;
     }
 
-    if (hasFrame)
+    if (hasFrame && !gs.m_debugHistoryPaused) // unlocked peek: the GS thread holds the state lock per packet
     {
         std::lock_guard<std::recursive_mutex> lock(gs.m_stateMutex);
         gs.recordPresentDebugEventUnlocked(displayFbp, sourceFbp, width, height, usedPreferred);

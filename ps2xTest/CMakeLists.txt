@@ -107,6 +107,14 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebI
     EnableFastReleaseMode(ps2x_tests)
 endif()
 
+# Replays a GS stream capture (PS2X_GS_CAPTURE) through the GS frontend and Vulkan backend.
+add_executable(ps2x_gs_replay src/gs_replay_main.cpp)
+target_include_directories(ps2x_gs_replay PRIVATE ${CMAKE_SOURCE_DIR}/ps2xRuntime/include)
+target_link_libraries(ps2x_gs_replay PRIVATE ps2_runtime)
+if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
+    EnableFastReleaseMode(ps2x_gs_replay)
+endif()
+
 # Replays recorded VU1 MSCALs through the interpreter and through recompiled microprograms and
 # compares every output. PS2X_VU_REPLAY_GENERATED: ps2_vu_recomp output(s) to link in.
 set(PS2X_VU_REPLAY_GENERATED "" CACHE STRING "Generated VU microprogram sources for ps2x_vu_replay")

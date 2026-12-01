@@ -48,6 +48,11 @@ public:
     void TextureFlush() override;
     void Sync(GSSyncReason reason) override;
     PresentationFrame Present(const GSPresentationRequest &request) override;
+    // Present without the display conversion: brings every page to the CPU (as Present) and copies
+    // local memory into `out`, for GSCpuBackend::PresentFromLocalMemory on another thread.
+    void SnapshotForPresent(std::vector<uint8_t> &out);
+    // Prints the statistics line (and PS2X_GS_GPUTIME's GPU time) now and starts counting afresh.
+    void ReportStats();
 
     bool ClearFramebuffer(const GSContext &context, uint32_t rgba) override;
     uint32_t ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes) override;
@@ -135,6 +140,25 @@ private:
         Count
     };
 
+    // What buildPrimitive derives from the draw state alone, kept while the state stays the same.
+    struct StateInfo
+    {
+        bool valid = false;
+        GSDrawState key{};
+        uint32_t ztest = 0;
+        int ofx = 0, ofy = 0;
+        bool depthUsed = false;
+        GpuState st{};
+        Fallback formatFallback = Fallback::None;
+        bool texCached = false; // small texture: texPages stands in for per-primitive bounds
+        PageSet texPages;
+    };
+    const StateInfo &stateInfo(const GSDrawState &state);
+    StateInfo m_stateInfo;
+    uint32_t m_texFastPages = 4;
+
+    uint64_t m_texFastPrims = 0;
+
     // A batch on its way to the GPU: its records, the pages it uploads, and the fence that says when
     // all of them may be reused. Submissions are not waited for; a slot is only waited on when the
     // ring comes round to it again, or when the CPU needs memory the GPU writes (a download).
@@ -219,6 +243,8 @@ private:
 
     void verifyBatch(const PageSet &written);
     void reportStats();
+    // Present up to the display conversion: every page CPU-side, statistics, PS2X_GS_VRAMHASH.
+    void preparePresent();
 
     static PageSet pagesForRect(uint32_t psm, uint32_t block, uint32_t bw, int x0, int y0, int x1, int y1);
     // Adds the blocks of a rectangle; false when the layout is not modelled (callers then assume overlap).
@@ -368,9 +394,11 @@ private:
     double m_timestampNs = 1.0;
     uint64_t m_timestampMask = ~0ull;
     uint64_t m_lastSlotEnd = 0;
+    uint64_t m_lastSlotFinish = 0;
     struct GpuTime
     {
         double prepNs = 0, dispatchNs = 0, busyNs = 0, idleNs = 0;
+        double slotBusyNs = 0, slotIdleNs = 0; // whole slots, first command to last
         uint64_t segments = 0, submits = 0, untimed = 0;
         // by tiles in the segment: 1, 2-4, 5-16, 17-64, 65-256, 257+
         double bucketNs[6] = {};

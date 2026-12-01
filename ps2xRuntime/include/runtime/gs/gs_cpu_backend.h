@@ -64,6 +64,9 @@ public:
     uint32_t ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const override;
     void WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value) override;
     void SnapshotVram(std::vector<uint8_t> &out) const override;
+    // The display conversion of Present, from this backend's local memory as it stands (e.g. a
+    // snapshot another backend handed over).
+    PresentationFrame PresentFromLocalMemory(const GSPresentationRequest &request);
     GSTransferSnapshot GetTransferSnapshot() const override;
 
 private:
@@ -313,7 +316,6 @@ private:
 
     void PerformLocalToLocalTransfer();
     void PerformLocalToHostTransfer();
-    PresentationFrame PresentFromLocalMemory(const GSPresentationRequest &request);
     bool CopyFrameToHostRgba(const GSFrameReg &frame,
                              uint32_t width,
                              uint32_t height,
