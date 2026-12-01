@@ -324,6 +324,18 @@ namespace ps2vu
             }
         }
 
+        // commit() when the generated code knows that no flag or P entry is queued and a queued Q
+        // result is due.
+        void commitQ(VU1State &st)
+        {
+            if (qPending)
+            {
+                st.q = qValue;
+                st.status = (st.status & 0xFCFu) | qDi | (qDi << 6);
+                qPending = false;
+            }
+        }
+
         // Cycle at which everything queued has retired (for the end-of-program flush).
         int64_t drainCycle(int64_t c) const
         {

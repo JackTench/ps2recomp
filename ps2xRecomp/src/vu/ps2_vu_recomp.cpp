@@ -23,6 +23,7 @@
 #include <toml.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -106,6 +107,114 @@ namespace
     }
     bool writesMacFlags(uint32_t upper);
 
+    // ---------------------------------------------------------------------------------------
+    // Generation-time pipeline timing.
+    //
+    // The generated code keeps the current VU cycle in `cyc`. What the generator knows about the
+    // ready cycle of each timed resource is tracked relative to it, so stalls against results
+    // produced earlier in straight-line code are resolved while generating, and only ready
+    // cycles that really depend on the path taken are kept in Timing (T.rf/T.ri/T.ra) and
+    // compared at run time. Labels with one predecessor inherit its knowledge; at joins (and
+    // whenever the region is left) the pending ready cycles are stored to T, and the label
+    // starts from the join of what every predecessor delivers (found by iterating to a fixpoint).
+    // ---------------------------------------------------------------------------------------
+    enum : int
+    {
+        kResVf = 0,     // 32 registers x 4 lanes (index reg * 4 + lane)
+        kResVi = 128,   // 16
+        kResAcc = 144,  // 4 lanes
+        kResQ = 148,    // pp.qStall(): ready cycle of the pending FDIV result
+        kResP = 149,    // pp.pStall(): ready cycle of the last EFU result
+        kResEfu = 151,  // pp.efuResourceReady
+        kResPMax = 150, // latest ready cycle of any pending EFU result (only decides commits)
+        kResFlags = 152,// latest ready cycle of any pending flag entry (only decides commits)
+        kResCount = 153
+    };
+    bool isPipeRes(int r) { return r >= kResQ; }
+
+    // Largest ready distance a resource can have (bounds what a region entry can inherit).
+    int16_t resTop(int r)
+    {
+        if (r < kResVi)
+            return 4;  // FMAC / LSU loads
+        if (r < kResAcc)
+            return 4;  // ILW
+        if (r < kResQ)
+            return static_cast<int16_t>(kAccForwardLatency);
+        if (r == kResQ)
+            return 13; // RSQRT
+        if (r == kResFlags)
+            return static_cast<int16_t>(kFmacLatency);
+        return 54;     // ERCPR..ESIN, EEXP
+    }
+
+    struct ResState
+    {
+        // exact: ready at exactly cyc + v (v > 0). Otherwise ready by cyc + v at the latest
+        // (v >= 0, 0 = ready), and when v > 0 the run-time value holds it (inMem).
+        // inMem: T holds the ready cycle; else T holds an older one, at most cyc + mem.
+        // Pipe resources (Q, P, EFU, ...) are always in memory: Pipes keeps them.
+        int16_t v = 0;
+        int16_t mem = 0;
+        bool exact = false;
+        bool inMem = true;
+        bool operator==(const ResState &o) const { return v == o.v && mem == o.mem && exact == o.exact && inMem == o.inMem; }
+    };
+
+    struct TimingState
+    {
+        std::array<ResState, kResCount> r{};
+        // Something may be queued in the flag FIFO / Q / P pipeline (a commit is not a no-op).
+        bool flagsMay = true, qMay = true, pMay = true;
+        bool operator==(const TimingState &o) const { return r == o.r && flagsMay == o.flagsMay && qMay == o.qMay && pMay == o.pMay; }
+
+        static TimingState top()
+        {
+            TimingState t;
+            for (int i = 0; i < kResCount; ++i)
+                t.r[i].v = resTop(i);
+            return t;
+        }
+        void advance(int n)
+        {
+            for (ResState &x : r)
+            {
+                if (x.exact)
+                {
+                    x.v = static_cast<int16_t>(x.v - n);
+                    if (x.v <= 0)
+                    {
+                        x.exact = false;
+                        x.v = 0;
+                    }
+                }
+                else
+                    x.v = static_cast<int16_t>(std::max(0, x.v - n));
+                x.mem = static_cast<int16_t>(std::max(0, x.mem - n));
+            }
+        }
+        // What a join label sees after materialize(): every ready cycle in T.
+        TimingState stored() const
+        {
+            TimingState t = *this;
+            for (ResState &x : t.r)
+            {
+                x.exact = false;
+                x.inMem = true;
+                x.mem = 0;
+            }
+            return t;
+        }
+        void joinWith(const TimingState &o)
+        {
+            for (int i = 0; i < kResCount; ++i)
+                r[i].v = std::max(r[i].v, o.r[i].v);
+            flagsMay = flagsMay || o.flagsMay;
+            qMay = qMay || o.qMay;
+            pMay = pMay || o.pMay;
+        }
+    };
+
     class Generator
     {
     public:
@@ -181,6 +290,24 @@ namespace
 
         bool checkPair(uint32_t pc);
         void noteTiming(const DecodedPair &d);
+
+        // Generation-time timing (see TimingState).
+        TimingState m_ts;
+        bool m_counting = false;  // first pass: only count the gotos into each label
+        bool m_unreached = false; // the label being emitted has no known entry state yet
+        std::map<std::string, int> m_predCount;
+        std::map<std::string, TimingState> m_labelIn;   // assumed entry states
+        std::map<std::string, TimingState> m_labelNext; // what the predecessors delivered
+        uint32_t m_pairQLatency = 0; // set by lowerCode: the pair pushes a Q / P result
+        uint32_t m_pairPLatency = 0;
+        std::string emitPass();
+        std::string entryLabel() const { return "L_" + hex(m_entry); }
+        void enterLabel(const std::string &label);
+        std::string edgeTo(const std::string &label);
+        std::string materialize() const;
+        void writeRes(int r, uint32_t latency);
+        std::string commitCode();
+        std::string resTerm(int r) const;
 
         // Code emission.
         std::string stall(const DecodedPair &d, uint32_t pc);
@@ -373,40 +500,153 @@ namespace
     std::string ri(int reg) { return "T.ri[" + std::to_string(reg) + "]"; }
     std::string ra(int c) { return "T.ra[" + std::to_string(c) + "]"; }
 
+    std::string Generator::resTerm(int r) const
+    {
+        if (r < kResVi)
+            return rf(r / 4, r % 4);
+        if (r < kResAcc)
+            return ri(r - kResVi);
+        if (r < kResQ)
+            return ra(r - kResAcc);
+        if (r == kResQ)
+            return "pp.qStall()";
+        if (r == kResP)
+            return "pp.pStall()";
+        if (r == kResEfu)
+            return "pp.efuResourceReady";
+        throw std::logic_error("resource without a run-time ready cycle");
+    }
+
+    // Stores every ready cycle T does not hold yet (or holds stale and not yet passed). Does not
+    // change m_ts: used before leaving the region or jumping to a join label.
+    std::string Generator::materialize() const
+    {
+        std::ostringstream o;
+        for (int i = 0; i < kResQ; ++i)
+        {
+            const ResState &x = m_ts.r[i];
+            if (x.inMem)
+                continue;
+            if (x.exact)
+                o << "        " << resTerm(i) << " = cyc + " << x.v << ";\n";
+            else if (x.mem > 0)
+                o << "        " << resTerm(i) << " = 0;\n";
+        }
+        return o.str();
+    }
+
+    void Generator::writeRes(int r, uint32_t latency)
+    {
+        if (latency == 0u || static_cast<int>(latency) > resTop(r))
+            throw std::logic_error("ready latency " + std::to_string(latency) + " outside the timing model");
+        ResState &x = m_ts.r[r];
+        if (isPipeRes(r))
+        {
+            x.v = static_cast<int16_t>(latency);
+            x.exact = true;
+            return;
+        }
+        const int16_t memBound = x.inMem ? x.v : x.mem;
+        x.v = static_cast<int16_t>(latency);
+        x.mem = memBound;
+        x.exact = true;
+        x.inMem = false;
+    }
+
+    // Retire the pipelines at cyc, skipped when nothing can be queued.
+    std::string Generator::commitCode()
+    {
+        TimingState &t = m_ts;
+        if (!t.flagsMay && !t.qMay && !t.pMay)
+            return "";
+        const auto due = [&](int r) { return !t.r[r].exact && t.r[r].v == 0; };
+        std::string code;
+        if (!t.flagsMay && !t.pMay && due(kResQ))
+            code = "        pp.commitQ(st);\n"; // only a due Q result can be queued
+        else
+            code = "        pp.commit(st, cyc);\n";
+        if (due(kResFlags))
+            t.flagsMay = false;
+        if (due(kResQ))
+            t.qMay = false;
+        if (due(kResPMax))
+            t.pMay = false;
+        return code;
+    }
+
+    // The stall before a pair. Ready cycles known while generating are folded into a constant;
+    // only those that depend on the path taken are compared at run time.
     std::string Generator::stall(const DecodedPair &d, uint32_t pc)
     {
         (void)pc;
-        std::ostringstream o;
-        std::set<std::string> terms;
+        std::set<int> reads;
         for (const InstructionUsage *u : {&d.upperUsage, &d.lowerUsage})
         {
             for (uint32_t i = 0; i < u->vfReadCount; ++i)
                 for (uint32_t c = 0; c < 4; ++c)
                     if (u->vfRead[i].reg != 0 && (u->vfRead[i].lanes & laneForComponent(c)))
-                        terms.insert(rf(u->vfRead[i].reg, c));
+                        reads.insert(kResVf + u->vfRead[i].reg * 4 + static_cast<int>(c));
             for (int r = 1; r < 16; ++r)
                 if (u->viRead & (1u << r))
-                    terms.insert(ri(r));
+                    reads.insert(kResVi + r);
             for (uint32_t c = 0; c < 4; ++c)
                 if (u->accRead & laneForComponent(c))
-                    terms.insert(ra(c));
+                    reads.insert(kResAcc + static_cast<int>(c));
         }
         const InstructionUsage &lu = d.lowerUsage;
         if (lu.pipeline == PipelineFdiv || lu.waitQ)
-            terms.insert("pp.qStall()");
+            reads.insert(kResQ);
         if (lu.pipeline == PipelineEfu && !lu.waitP)
-            terms.insert("pp.efuResourceReady");
+            reads.insert(kResEfu);
         if (lu.waitP)
-            terms.insert("pp.pStall()");
+            reads.insert(kResP);
         const bool kick = lu.pipeline == PipelineXgkick;
-        if (terms.empty() && !kick)
-            return "";
-        o << "        {\n            int64_t t = cyc;\n";
-        for (const std::string &t : terms)
-            o << "            t = ps2vu::maxc(t, " << t << ");\n";
+
+        int s = 0;
+        for (int r : reads)
+            if (m_ts.r[r].exact)
+                s = std::max<int>(s, m_ts.r[r].v);
+        std::vector<int> dyn;
+        for (int r : reads)
+            if (!m_ts.r[r].exact && m_ts.r[r].v > s)
+                dyn.push_back(r);
+
+        std::ostringstream o;
+        if (dyn.empty() && !kick)
+        {
+            if (s > 0)
+            {
+                o << "    cyc += " << s << "; // stall\n";
+                m_ts.advance(s);
+            }
+            return o.str();
+        }
+        // The stall's length is only known at run time: ready cycles that could still be in
+        // the future afterwards go to T first.
+        for (int i = 0; i < kResQ; ++i)
+        {
+            ResState &x = m_ts.r[i];
+            if (x.exact && x.v > s && !x.inMem)
+            {
+                o << "    " << resTerm(i) << " = cyc + " << x.v << ";\n";
+                x.inMem = true;
+            }
+        }
+        o << "        {\n            int64_t t = cyc" << (s > 0 ? " + " + std::to_string(s) : std::string()) << ";\n";
+        for (int r : dyn)
+            o << "            t = ps2vu::maxc(t, " << resTerm(r) << ");\n";
         if (kick)
             o << "            if (xg.active) { xg.progressTo(env, cyc); if (xg.active) t = ps2vu::maxc(t, xg.finish(env)); }\n";
         o << "            cyc = t;\n        }\n";
+        // cyc advanced by s or more.
+        for (ResState &x : m_ts.r)
+        {
+            x.v = static_cast<int16_t>(std::max(0, x.v - s));
+            x.exact = false;
+            x.mem = static_cast<int16_t>(std::max(0, x.mem - s));
+        }
+        for (int r : dyn)
+            m_ts.r[r].v = 0; // waited for
         return o.str();
     }
 
@@ -615,7 +855,6 @@ namespace
                 return "";
             return "        " + vi(r) + " = ps2vu::vi16(" + expr + ");\n";
         };
-        const std::string commit = "        pp.commit(st, cyc);\n";
         const uint32_t target = branchTarget(pc);
         const auto takenTo = [&](const std::string &cond)
         {
@@ -647,32 +886,32 @@ namespace
         case 0x09: // ISUBIU
             return setVi(viT, "(int16_t)(" + vi(viS) + " - " + imm15 + ")");
         case 0x10: // FCEQ
-            return commit + "        st.vi[1] = ((st.clip & 0xFFFFFFu) == 0x" + hex(in & 0xFFFFFFu, 6) + "u) ? 1 : 0;\n";
+            return commitCode() + "        st.vi[1] = ((st.clip & 0xFFFFFFu) == 0x" + hex(in & 0xFFFFFFu, 6) + "u) ? 1 : 0;\n";
         case 0x11: // FCSET
             push += "        pp.pushFlags(st, cyc, 0, 0, 0, 0x" + hex(in & 0xFFFFFFu, 6) + "u, ps2vu::WritesClip);\n";
             return "        wc = 0x" + hex(in & 0xFFFFFFu, 6) + "u;\n";
         case 0x12: // FCAND
-            return commit + "        st.vi[1] = ((st.clip & 0x" + hex(in & 0xFFFFFFu, 6) + "u) != 0) ? 1 : 0;\n";
+            return commitCode() + "        st.vi[1] = ((st.clip & 0x" + hex(in & 0xFFFFFFu, 6) + "u) != 0) ? 1 : 0;\n";
         case 0x13: // FCOR
-            return commit + "        st.vi[1] = ((st.clip | 0x" + hex(in & 0xFFFFFFu, 6) + "u) == 0xFFFFFFu) ? 1 : 0;\n";
+            return commitCode() + "        st.vi[1] = ((st.clip | 0x" + hex(in & 0xFFFFFFu, 6) + "u) == 0xFFFFFFu) ? 1 : 0;\n";
         case 0x14: // FSEQ
-            return viT ? commit + "        " + vi(viT) + " = ((st.status & 0xFFFu) == " + imm12 + ") ? 1 : 0;\n" : "";
+            return viT ? commitCode() + "        " + vi(viT) + " = ((st.status & 0xFFFu) == " + imm12 + ") ? 1 : 0;\n" : "";
         case 0x15: // FSSET
             if (m_statusLive)
                 push += "        pp.pushFlags(st, cyc, 0, " + imm12 + " & 0xFC0u, 0, 0, ps2vu::WritesSticky);\n";
             return "";
         case 0x16: // FSAND
-            return viT ? commit + "        " + vi(viT) + " = (int32_t)((st.status & 0xFFFu) & " + imm12 + ");\n" : "";
+            return viT ? commitCode() + "        " + vi(viT) + " = (int32_t)((st.status & 0xFFFu) & " + imm12 + ");\n" : "";
         case 0x17: // FSOR
-            return viT ? commit + "        " + vi(viT) + " = (int32_t)((st.status & 0xFFFu) | " + imm12 + ");\n" : "";
+            return viT ? commitCode() + "        " + vi(viT) + " = (int32_t)((st.status & 0xFFFu) | " + imm12 + ");\n" : "";
         case 0x18: // FMEQ
-            return viT ? commit + "        " + vi(viT) + " = ((st.mac & 0xFFFFu) == (uint32_t)(uint16_t)" + vi(viS) + ") ? 1 : 0;\n" : "";
+            return viT ? commitCode() + "        " + vi(viT) + " = ((st.mac & 0xFFFFu) == (uint32_t)(uint16_t)" + vi(viS) + ") ? 1 : 0;\n" : "";
         case 0x1A: // FMAND
-            return viT ? commit + "        " + vi(viT) + " = (int32_t)(st.mac & (uint32_t)(uint16_t)" + vi(viS) + ");\n" : "";
+            return viT ? commitCode() + "        " + vi(viT) + " = (int32_t)(st.mac & (uint32_t)(uint16_t)" + vi(viS) + ");\n" : "";
         case 0x1B: // FMOR
-            return viT ? commit + "        " + vi(viT) + " = (int32_t)(st.mac | (uint32_t)(uint16_t)" + vi(viS) + ");\n" : "";
+            return viT ? commitCode() + "        " + vi(viT) + " = (int32_t)(st.mac | (uint32_t)(uint16_t)" + vi(viS) + ");\n" : "";
         case 0x1C: // FCGET
-            return viT ? commit + "        " + vi(viT) + " = (int32_t)(st.clip & 0x0FFFu);\n" : "";
+            return viT ? commitCode() + "        " + vi(viT) + " = (int32_t)(st.clip & 0x0FFFu);\n" : "";
         case 0x20: // B
             return takenTo("true");
         case 0x21: // BAL
@@ -757,14 +996,17 @@ namespace
             o << sync << "        { uint32_t w[4]; std::memcpy(w, " << vf(vfS) << ", 16); ps2vu::storeWords<" << D << ">(env, (uint32_t)(uint16_t)" << vi(viT) << " * 16u, w); }\n";
             return o.str();
         case 0x38: // DIV
-            o << commit << "        { float r; uint32_t di; ps2vu::divide(ps2vu::norm(" << vf(vfS) << "[" << fsf << "]), ps2vu::norm(" << vf(vfT) << "[" << ftf
+            m_pairQLatency = 7u;
+            o << commitCode() << "        { float r; uint32_t di; ps2vu::divide(ps2vu::norm(" << vf(vfS) << "[" << fsf << "]), ps2vu::norm(" << vf(vfT) << "[" << ftf
               << "]), r, di); pp.pushQ(cyc, r, 7u, di); }\n";
             return o.str();
         case 0x39: // SQRT
-            o << commit << "        { const float v = ps2vu::norm(" << vf(vfT) << "[" << ftf << "]); pp.pushQ(cyc, std::sqrt(std::fabs(v)), 7u, v < 0.0f ? 0x10u : 0u); }\n";
+            m_pairQLatency = 7u;
+            o << commitCode() << "        { const float v = ps2vu::norm(" << vf(vfT) << "[" << ftf << "]); pp.pushQ(cyc, std::sqrt(std::fabs(v)), 7u, v < 0.0f ? 0x10u : 0u); }\n";
             return o.str();
         case 0x3A: // RSQRT
-            o << commit << "        { float r; uint32_t di; ps2vu::rsqrt(ps2vu::norm(" << vf(vfS) << "[" << fsf << "]), ps2vu::norm(" << vf(vfT) << "[" << ftf
+            m_pairQLatency = 13u;
+            o << commitCode() << "        { float r; uint32_t di; ps2vu::rsqrt(ps2vu::norm(" << vf(vfS) << "[" << fsf << "]), ps2vu::norm(" << vf(vfT) << "[" << ftf
               << "]), r, di); pp.pushQ(cyc, r, 13u, di); }\n";
             return o.str();
         case 0x3B: // WAITQ
@@ -793,7 +1035,7 @@ namespace
         case 0x43: // RXOR
             return "        st.r = 0x3F800000u | ((st.r ^ ps2vu::fbits(" + vf(vfS) + "[" + std::to_string(fsf) + "])) & 0x007FFFFFu);\n";
         case 0x64: // MFP
-            return commit + lanesOf("st.p");
+            return commitCode() + lanesOf("st.p");
         case 0x68: // XTOP
             return setVi(viT, "(int32_t)(st.top & 0x3FFu)");
         case 0x69: // XITOP
@@ -826,33 +1068,34 @@ namespace
             case 0x7D: value = "ps2vu::efuEexp(" + c + ")"; break;
             default: break;
             }
-            return commit + "        pp.pushP(cyc, " + value + ", " + std::to_string(lat) + "u);\n";
+            m_pairPLatency = static_cast<uint32_t>(lat);
+            return commitCode() + "        pp.pushP(cyc, " + value + ", " + std::to_string(lat) + "u);\n";
         }
         if (sp == 0x7B) // WAITP
             return "";
         return "#error unsupported lower special\n";
     }
 
+    // The pair's results: ready cycles relative to its issue cycle (cyc before the increment).
     std::string Generator::readyUpdates(const DecodedPair &d)
     {
-        std::ostringstream o;
         const VfAccess lw = d.lowerUsage.vfWrite;
         if (lw.reg != 0 && d.suppressedLowerVf != lw.reg)
             for (uint32_t c = 0; c < 4; ++c)
                 if (lw.lanes & laneForComponent(c))
-                    o << "        " << rf(lw.reg, c) << " = cyc + " << writeLatency(d.lowerUsage) << ";\n";
+                    writeRes(kResVf + lw.reg * 4 + static_cast<int>(c), writeLatency(d.lowerUsage));
         const VfAccess uw = d.upperUsage.vfWrite;
         if (uw.reg != 0)
             for (uint32_t c = 0; c < 4; ++c)
                 if (uw.lanes & laneForComponent(c))
-                    o << "        " << rf(uw.reg, c) << " = cyc + " << writeLatency(d.upperUsage) << ";\n";
+                    writeRes(kResVf + uw.reg * 4 + static_cast<int>(c), writeLatency(d.upperUsage));
         for (int r = 1; r < 16; ++r)
             if (d.lowerUsage.viWrite & (1u << r))
-                o << "        " << ri(r) << " = cyc + " << viWriteLatency(d.lowerUsage) << ";\n";
+                writeRes(kResVi + r, viWriteLatency(d.lowerUsage));
         for (uint32_t c = 0; c < 4; ++c)
             if (d.upperUsage.accWrite & laneForComponent(c))
-                o << "        " << ra(c) << " = cyc + " << kAccForwardLatency << ";\n";
-        return o.str();
+                writeRes(kResAcc + static_cast<int>(c), kAccForwardLatency);
+        return "";
     }
 
     std::string disasmComment(const DecodedPair &d)
@@ -871,9 +1114,10 @@ namespace
         o << "    // 0x" << hex(pc) << ": " << disasmComment(d) << "\n";
         o << stall(d, pc);
         o << "    {\n";
-        const bool needCommit = upperReadsQ(d.upper);
-        if (needCommit)
-            o << "        pp.commit(st, cyc);\n";
+        m_pairQLatency = 0;
+        m_pairPLatency = 0;
+        if (upperReadsQ(d.upper))
+            o << commitCode();
         std::string upperWrite, upperPush, lowerPush;
         bool writesVf0 = false;
         o << upperCompute(pc, d, upperWrite, upperPush, writesVf0);
@@ -898,8 +1142,29 @@ namespace
             o << "        st.vf[0][0] = 0.0f; st.vf[0][1] = 0.0f; st.vf[0][2] = 0.0f; st.vf[0][3] = 1.0f;\n";
         o << upperPush << lowerPush;
         o << readyUpdates(d);
+        if ((upperPush + lowerPush).find("pp.pushFlags(") != std::string::npos)
+        {
+            writeRes(kResFlags, kFmacLatency);
+            m_ts.flagsMay = true;
+        }
+        if (m_pairQLatency != 0u)
+        {
+            writeRes(kResQ, m_pairQLatency);
+            m_ts.qMay = true;
+        }
+        if (m_pairPLatency != 0u)
+        {
+            writeRes(kResP, m_pairPLatency);
+            if (m_pairPLatency > 1u)
+                writeRes(kResEfu, m_pairPLatency - 1u);
+            ResState &pm = m_ts.r[kResPMax];
+            pm.v = std::max<int16_t>(pm.v, static_cast<int16_t>(m_pairPLatency));
+            pm.exact = false;
+            m_ts.pMay = true;
+        }
         o << "        cyc += 1;\n";
         o << "    }\n";
+        m_ts.advance(1);
         return o.str();
     }
 
@@ -921,6 +1186,7 @@ namespace
     std::string Generator::endAt(const std::string &pcExpr, bool pending, const std::string &pendingTarget)
     {
         std::ostringstream o;
+        o << materialize();
         o << "        T.cyc = cyc; T.endPc = " << pcExpr << "; T.endPending = " << (pending ? "true" : "false") << ";";
         if (pending)
             o << " st.branchTarget = " << pendingTarget << ";";
@@ -947,19 +1213,20 @@ namespace
     std::string Generator::dispatch(uint32_t fromPc, const std::string &targetExpr)
     {
         (void)fromPc;
-        return "        T.cyc = cyc; return " + targetExpr + ";\n";
+        return materialize() + "        T.cyc = cyc; return " + targetExpr + ";\n";
     }
 
     // Transfer from the pair at `from` (already executed) to `to`.
     std::string Generator::successor(uint32_t from, uint32_t to)
     {
         const int bk = backupFor(from, to);
+        std::string label = "L_" + hex(to);
         if (bk > 0)
         {
             m_variantsWanted.insert({to, bk});
-            return "    goto L_" + hex(to) + "_bk" + std::to_string(bk) + ";\n";
+            label += "_bk" + std::to_string(bk);
         }
-        return "    goto L_" + hex(to) + ";\n";
+        return edgeTo(label) + "    goto " + label + ";\n";
     }
 
     std::string haltCheck(const DecodedPair &d, std::string &cond)
@@ -1007,7 +1274,9 @@ namespace
             const uint32_t target = branchTarget(pc);
             if (isConditional(d.lower))
             {
+                const TimingState before = m_ts;
                 o << "    if (taken) {\n" << terminal(target, -1) << "    }\n";
+                m_ts = before;
                 o << terminal(after, -1);
             }
             else
@@ -1048,8 +1317,55 @@ namespace
         return o.str();
     }
 
-    std::string Generator::emit()
+    void Generator::enterLabel(const std::string &label)
     {
+        m_unreached = false;
+        if (m_counting)
+        {
+            m_ts = TimingState::top();
+            return;
+        }
+        const auto it = m_labelIn.find(label);
+        if (it == m_labelIn.end())
+        {
+            m_unreached = true; // not reached yet in the fixpoint iteration; code is discarded
+
+            m_ts = TimingState::top();
+        }
+        else
+            m_ts = it->second;
+    }
+
+    // A goto to label: a label with one predecessor continues with what is known here; at a join
+    // the ready cycles go to T and the label's entry state is the join of its predecessors'.
+    std::string Generator::edgeTo(const std::string &label)
+    {
+        if (m_counting)
+        {
+            ++m_predCount[label];
+            return "";
+        }
+        const bool join = label == entryLabel() || m_predCount[label] != 1;
+        if (m_unreached)
+            return join ? materialize() : "";
+        if (!join)
+        {
+            m_labelNext[label] = m_ts;
+            return "";
+        }
+        const TimingState stored = m_ts.stored();
+        const auto it = m_labelNext.find(label);
+        if (it == m_labelNext.end())
+            m_labelNext.emplace(label, stored);
+        else
+            it->second.joinWith(stored);
+        return materialize();
+    }
+
+    std::string Generator::emitPass()
+    {
+        m_variantsWanted.clear();
+        m_variantsEmitted.clear();
         std::ostringstream o;
         o << "static uint32_t " << m_name << "(ps2vu::MicroEnv &env, ps2vu::Timing &T)\n{\n";
         o << "    VU1State &st = *env.st;\n";
@@ -1066,9 +1382,11 @@ namespace
         for (uint32_t pc : m_normal)
         {
             const DecodedPair &d = pair(pc);
-            o << "L_" << hex(pc) << ":\n";
+            const std::string label = "L_" + hex(pc);
+            enterLabel(label);
+            o << label << ":\n";
             if (m_loopHeads.count(pc))
-                o << "    if (cyc >= env.cycleLimit) { T.cyc = cyc; return ps2vu::kRegionHandBack | 0x" << hex(pc) << "u; }\n";
+                o << "    if (cyc >= env.cycleLimit) {\n" << materialize() << "        T.cyc = cyc; return ps2vu::kRegionHandBack | 0x" << hex(pc) << "u;\n    }\n";
             if (isBranch(d))
                 o << emitBranchPair(pc, -1);
             else
@@ -1087,12 +1405,39 @@ namespace
             for (const auto &[pc, reg] : todo)
             {
                 m_variantsEmitted.insert({pc, reg});
-                o << "L_" << hex(pc) << "_bk" << reg << ":\n";
+                const std::string label = "L_" + hex(pc) + "_bk" + std::to_string(reg);
+                enterLabel(label);
+                o << label << ":\n";
                 o << emitBranchPair(pc, reg) << "\n";
             }
         }
         o << "}\n";
         return o.str();
+    }
+
+    // Emits the region: one pass counting the predecessors of each label, then passes until
+    // the entry state assumed for every label is what its predecessors deliver.
+    std::string Generator::emit()
+    {
+        m_counting = true;
+        m_predCount.clear();
+        emitPass();
+        m_counting = false;
+
+        m_labelIn.clear();
+        m_labelIn[entryLabel()] = TimingState::top();
+        for (int pass = 0; pass < 1000; ++pass)
+        {
+            m_labelNext.clear();
+            m_labelNext[entryLabel()] = TimingState::top();
+            const std::string text = emitPass();
+            // Labels still unreached now are dead code (e.g. a pair only ever entered as a _bk
+            // variant); they keep the conservative entry state.
+            if (m_labelNext == m_labelIn)
+                return text;
+            m_labelIn = m_labelNext;
+        }
+        throw std::logic_error(m_name + ": timing analysis did not converge");
     }
 }
 
