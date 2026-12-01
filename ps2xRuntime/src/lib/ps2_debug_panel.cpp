@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "runtime/host/host_platform.h"
 #include "ps2_debug_panel.h"
 #include "ps2_runtime.h"
@@ -2182,6 +2183,9 @@ void PS2DebugPanel::initialize()
     {
         // The host platform owns the ImGui context and backends.
         m_initialized = true;
+        // Hidden until F1, or shown from the start with PS2X_DEBUG_UI=1.
+        const char *show = std::getenv("PS2X_DEBUG_UI");
+        m_visible = show && *show && *show != '0';
     }
 #endif
 }
