@@ -1228,6 +1228,31 @@ namespace
     }
 }
 
+namespace
+{
+    // DMA chain buffers for reuse: a chain is several MB in LCS frames, and a fresh vector that size
+    // is fresh mmap memory (a page fault per page) grown by reallocation (copies) every time.
+    thread_local std::vector<std::vector<uint8_t>> t_chainBuffers;
+
+    std::vector<uint8_t> takeChainBuffer()
+    {
+        if (t_chainBuffers.empty())
+            return {};
+        std::vector<uint8_t> buffer = std::move(t_chainBuffers.back());
+        t_chainBuffers.pop_back();
+        buffer.clear();
+        return buffer;
+    }
+
+    template <typename Transfers>
+    void recycleChainBuffers(Transfers &transfers)
+    {
+        for (auto &t : transfers)
+            if (t.chainData.capacity() != 0u && t_chainBuffers.size() < 4u)
+                t_chainBuffers.push_back(std::move(t.chainData));
+    }
+}
+
 bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 {
     if (isVu1StreamRegister(address))
@@ -1452,7 +1477,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     // of tags (LCS passes 4096 once its world sectors render).
                     const int kMaxChainTags = 1 << 20;
                     constexpr size_t kMaxChainBytes = 64u * 1024u * 1024u;
-                    std::vector<uint8_t> chainBuf;
+                    std::vector<uint8_t> chainBuf = takeChainBuffer();
 
                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
                     {
@@ -2191,6 +2216,7 @@ void PS2Memory::processPendingTransfers()
             }
         }
     }
+    recycleChainBuffers(m_pendingGifTransfers);
     m_pendingGifTransfers.clear();
 
     const bool hadVif0 = !m_pendingVif0Transfers.empty();
@@ -2249,6 +2275,7 @@ void PS2Memory::processPendingTransfers()
             }
         }
     }
+    recycleChainBuffers(m_pendingVif0Transfers);
     m_pendingVif0Transfers.clear();
 
     const bool hadVif1 = !m_pendingVif1Transfers.empty();
@@ -2307,6 +2334,7 @@ void PS2Memory::processPendingTransfers()
             }
         }
     }
+    recycleChainBuffers(m_pendingVif1Transfers);
     m_pendingVif1Transfers.clear();
 
     if (m_gifArbiter)

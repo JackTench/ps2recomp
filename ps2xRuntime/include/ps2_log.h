@@ -161,8 +161,14 @@ inline int &depth()
     static thread_local int d = 0;
     return d;
 }
+inline const bool g_aggressiveLogs = []()
+{
+    const char *value = std::getenv("PS2X_AGGRESSIVE_LOGS");
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
+}();
 // Tracing every generated function with a flush per line took ~90% of the EE thread,
-// so the trace is opt-in: set PS2X_TRACE_CALLS=1 to write ps2_log.txt.
+// so the trace is opt-in: set PS2X_TRACE_CALLS=1 to write ps2_log.txt (and build with
+// PS2X_ENABLE_CALL_TRACE=ON).
 inline bool trace_calls_enabled()
 {
     static const bool enabled = []()
@@ -203,10 +209,22 @@ inline void print_saved_location()
     ps2_log::log_entry(name); \
     struct _ps2_log_guard_ { const char *_n; _ps2_log_guard_(const char *n) : _n(n) {} \
         ~_ps2_log_guard_() { ps2_log::log_exit(_n); } } _ps2_log_guard_(name)
-#define PS2_IF_AGRESSIVE_LOGS(code) \
-    do                              \
-    {                               \
-        code;                       \
+// The guest's own printf output (rare, and the quickest way to see where a game is): whenever the
+// aggressive logs are compiled in.
+#define PS2_IF_GUEST_PRINTF_LOGS(code) \
+    do                                 \
+    {                                  \
+        code;                          \
+    } while (0)
+// The aggressive logs sit in hot paths (per vertex, per register write): they run only with
+// PS2X_AGGRESSIVE_LOGS=1, a branch on one flag otherwise.
+#define PS2_IF_AGRESSIVE_LOGS(code)                 \
+    do                                              \
+    {                                               \
+        if (__builtin_expect(ps2_log::g_aggressiveLogs, 0)) \
+        {                                           \
+            code;                                   \
+        }                                           \
     } while (0)
 
 #else
@@ -221,6 +239,7 @@ inline void print_saved_location() {}
 }
 #define PS_LOG_ENTRY(name) ((void)0)
 #define PS2_IF_AGRESSIVE_LOGS(code) ((void)0)
+#define PS2_IF_GUEST_PRINTF_LOGS(code) ((void)0)
 
 #endif
 

@@ -201,6 +201,10 @@ private:
     std::array<PendingViWrite, kMaxPendingViWrites> m_viWritePipeline{};
     std::array<PendingAccWrite, kMaxPendingAccWrites> m_accWritePipeline{};
     XgkickPipeline m_xgkick{};
+    // The pipeline state below is written only while the interpreter runs (run): when it has not run
+    // since it was last cleared, it is still clear. Recompiled microprograms never touch it, and
+    // clearing it (~3.5 KB) twice per VU0 microprogram call was measurable on the EE thread.
+    bool m_pipelinesUsed = true;
     std::array<std::array<uint64_t, 4>, 32> m_vfReady{};
     std::array<uint64_t, 16> m_viReady{};
     std::array<uint64_t, 4> m_accReady{};

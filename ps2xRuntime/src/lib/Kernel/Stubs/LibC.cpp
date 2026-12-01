@@ -565,7 +565,7 @@ namespace ps2_stubs
             {
                 rendered.resize(2048);
             }
-            PS2_IF_AGRESSIVE_LOGS({
+            PS2_IF_GUEST_PRINTF_LOGS({
                 const std::string logLine = sanitizeForLog(rendered);
                 uint32_t count = 0;
                 {
