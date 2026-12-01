@@ -296,6 +296,85 @@ void PS2Memory::processVIF1Data(uint32_t srcPhys, uint32_t sizeBytes)
     processVIF1Data(m_rdram + srcPhys, sizeBytes);
 }
 
+namespace
+{
+    // One vector of an UNPACK without mask or row addition (processVIF1Data's general loop in that
+    // case): VL 0/1/2 = 32/16/8-bit components, N components (V1 broadcasts), V4-5 = (VL 3, N 4).
+    template <uint32_t VL, uint32_t N>
+    inline void unpackVector(const uint8_t *src, uint32_t lanes[4], bool zeroExtend)
+    {
+        auto component = [&](uint32_t c) -> uint32_t
+        {
+            if constexpr (VL == 0u)
+            {
+                uint32_t v;
+                std::memcpy(&v, src + c * 4u, 4u);
+                return v;
+            }
+            else if constexpr (VL == 1u)
+            {
+                uint16_t v;
+                std::memcpy(&v, src + c * 2u, 2u);
+                return zeroExtend ? static_cast<uint32_t>(v) : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(v)));
+            }
+            else
+            {
+                const uint8_t v = src[c];
+                return zeroExtend ? static_cast<uint32_t>(v) : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(v)));
+            }
+        };
+        if constexpr (VL == 3u)
+        {
+            uint16_t packed;
+            std::memcpy(&packed, src, 2u);
+            lanes[0] = (packed & 0x1Fu) << 3;
+            lanes[1] = ((packed >> 5) & 0x1Fu) << 3;
+            lanes[2] = ((packed >> 10) & 0x1Fu) << 3;
+            lanes[3] = ((packed >> 15) & 0x01u) << 7;
+        }
+        else if constexpr (N == 1u)
+            lanes[0] = lanes[1] = lanes[2] = lanes[3] = component(0);
+        else
+            for (uint32_t c = 0; c < N; ++c)
+                lanes[c] = component(c);
+    }
+
+    template <uint32_t VL, uint32_t N>
+    void unpackVectors(uint8_t *vu1Data, const uint8_t *src, bool zeroExtend, uint32_t bytesPerVector, uint32_t count,
+                       uint32_t vuAddr, uint32_t cl, uint32_t wl)
+    {
+        static_assert(PS2_VU1_DATA_SIZE >= 0x400u * 16u, "destinations wrap at 1024 vectors");
+        uint32_t block = 0u, cycle = 0u; // write index = block * wl + cycle
+        for (uint32_t i = 0; i < count; ++i, src += bytesPerVector)
+        {
+            uint8_t *dst = vu1Data + ((vuAddr + block * cl + cycle) & 0x3FFu) * 16u;
+            uint32_t lanes[4];
+            if constexpr (N < 4u && !(N == 1u))
+                std::memcpy(lanes, dst, sizeof(lanes)); // lanes the vector does not set keep their value
+            unpackVector<VL, N>(src, lanes, zeroExtend);
+            std::memcpy(dst, lanes, sizeof(lanes));
+            if (++cycle == wl)
+            {
+                cycle = 0u;
+                ++block;
+            }
+        }
+    }
+
+    void unpackVu1Fast(uint8_t *vu1Data, const uint8_t *src, uint32_t vl, uint32_t vn, bool zeroExtend, uint32_t bytesPerVector,
+                       uint32_t count, uint32_t vuAddr, uint32_t cl, uint32_t wl)
+    {
+        using Fn = void (*)(uint8_t *, const uint8_t *, bool, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+        static constexpr Fn kUnpack[4][4] = {
+            {unpackVectors<0, 1>, unpackVectors<0, 2>, unpackVectors<0, 3>, unpackVectors<0, 4>},
+            {unpackVectors<1, 1>, unpackVectors<1, 2>, unpackVectors<1, 3>, unpackVectors<1, 4>},
+            {unpackVectors<2, 1>, unpackVectors<2, 2>, unpackVectors<2, 3>, unpackVectors<2, 4>},
+            {nullptr, nullptr, nullptr, unpackVectors<3, 4>},
+        };
+        kUnpack[vl & 3u][vn & 3u](vu1Data, src, zeroExtend, bytesPerVector, count, vuAddr, cl, wl);
+    }
+}
+
 void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 {
     if (sizeBytes == 0u)
@@ -630,7 +709,15 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 
             const bool zeroExtend = (imm & 0x4000u) != 0u;
 
-            if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
+            const uint32_t unpackMode = vif1_regs.mode & 3u;
+            if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes && !maskEnable && unpackMode != 1u &&
+                unpackMode != 2u && cl >= wl && (vl != 3u || vn == 3u))
+            {
+                // No mask, no row addition, every write cycle reads a vector: the loop below reduces
+                // to decompressing each vector over the lanes it does not set.
+                unpackVu1Fast(m_vu1Data, data + pos, vl, vn, zeroExtend, bytesPerVector, writeVectorCount, vuAddr, cl, wl);
+            }
+            else if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
             {
                 const uint8_t *srcBase = data + pos;
                 uint32_t srcIndex = 0u;

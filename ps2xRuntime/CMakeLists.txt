@@ -342,10 +342,11 @@ set_source_files_properties(src/lib/gs/gs_vulkan_backend.cpp PROPERTIES OBJECT_D
 # round each operation the same way (and the CPU result no longer depends on the host's -march).
 set_source_files_properties(src/lib/gs/gs_cpu_backend.cpp src/lib/gs/gs_vulkan_backend.cpp PROPERTIES COMPILE_OPTIONS
     "$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-ffp-contract=off>")
-# Line tables for the GS thread's code, so sampling profiles (ps2x_gs_replay --profile) resolve to
-# source lines. Debug info only: the generated code is the same.
+# Line tables for the GS/VIF/VU stream threads' code, so sampling profiles (ps2x_gs_replay --profile,
+# PS2X_PROFILE) resolve to source lines. Debug info only: the generated code is the same.
 set_property(SOURCE src/lib/gs/gs_frontend.cpp src/lib/gs/gs_vulkan_backend.cpp src/lib/gs/gs_cpu_backend.cpp
-    src/lib/gs/ps2_gs_memory.cpp APPEND PROPERTY COMPILE_OPTIONS "$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-gline-tables-only>")
+    src/lib/gs/ps2_gs_memory.cpp src/lib/ps2_vif1_interpreter.cpp src/lib/ps2_memory.cpp src/lib/vu/ps2_vu_stream.cpp
+    src/lib/vu/ps2_vu_micro.cpp APPEND PROPERTY COMPILE_OPTIONS "$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-gline-tables-only>")
 
 file(GLOB_RECURSE KERNEL_SRC_FILES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/Kernel/*.cpp"
