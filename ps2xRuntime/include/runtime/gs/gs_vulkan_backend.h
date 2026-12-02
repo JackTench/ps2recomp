@@ -25,6 +25,7 @@
 #include "runtime/vk/vk_context.h"
 
 #include <array>
+#include <atomic>
 #include <bitset>
 #include <map>
 #include <chrono>
@@ -79,6 +80,18 @@ public:
     void WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value) override;
     void SnapshotVram(std::vector<uint8_t> &out) const override;
     GSTransferSnapshot GetTransferSnapshot() const override;
+    void BeginStream() override
+    {
+        m_mutex.lock();
+        if (m_streamDepth++ == 0u)
+            m_streamThread.store(streamThreadToken(), std::memory_order_relaxed);
+    }
+    void EndStream() override
+    {
+        if (--m_streamDepth == 0u)
+            m_streamThread.store(0u, std::memory_order_relaxed);
+        m_mutex.unlock();
+    }
 
     static constexpr uint32_t kPageSize = 8192u;
     static constexpr uint32_t kPageCount = 512u;
@@ -172,9 +185,27 @@ private:
         Fallback formatFallback = Fallback::None;
         bool texCached = false; // small texture: texPages stands in for per-primitive bounds
         PageSet texPages;
+        uint64_t serial = 0; // new for every recomputed st
+        // Page shifts of the frame and depth formats; and the pages of the last primitive's page
+        // rectangle (page column/row ranges as keys) with what buildPrimitive derives from them.
+        uint32_t fpw = 0, fph = 0, zpw = 0, zph = 0;
+        bool pagesValid = false;
+        uint64_t frameKey = 0, depthKey = 0;
+        PageSet frame, depth;
+        bool texFast = false;   // the state's texPages stand in for the primitive's texels
+        bool depthShare = false; // frame and depth share a page
     };
     const StateInfo &stateInfo(const GSDrawState &state);
     StateInfo m_stateInfo;
+    uint64_t m_stateSerial = 0;
+    // What m_batchStates.back() was made from: the StateInfo serial and the fields queuing changes.
+    struct QueuedStateKey
+    {
+        uint64_t serial;
+        uint32_t flags, clut, clutSnap, clutMode;
+        bool operator==(const QueuedStateKey &) const = default;
+    };
+    QueuedStateKey m_lastQueuedState{};
     uint32_t m_texFastPages = 4;
 
     uint64_t m_texFastPrims = 0;
@@ -292,6 +323,14 @@ private:
 
     // The GS frontend calls in from the game thread and the presenter's thread.
     mutable std::recursive_mutex m_mutex;
+    // The thread inside BeginStream/EndStream (it holds m_mutex), as streamThreadToken() gives it.
+    std::atomic<uintptr_t> m_streamThread{0u};
+    uint32_t m_streamDepth = 0u;
+    static uintptr_t streamThreadToken()
+    {
+        static thread_local char token;
+        return reinterpret_cast<uintptr_t>(&token);
+    }
     ps2vk::Context m_vk;
     bool m_created = false;
     // Upscaling: m_layers = m_scale^2 copies of local memory and its version area in m_vram,
@@ -385,6 +424,17 @@ private:
     void recordStagedVersions(Slot &slot);
     PageSet m_versionedPages;
     std::vector<PageSet> m_primTexture;    // per queued primitive: the texture pages it samples
+    // The just-queued primitive's m_primTexture entry.
+    void setPrimTexture(const PageSet &pages)
+    {
+        if (m_primTexture.size() + 1u == m_batchPrims.size())
+            m_primTexture.push_back(pages);
+        else
+        {
+            m_primTexture.resize(m_batchPrims.size());
+            m_primTexture.back() = pages;
+        }
+    }
     std::vector<uint32_t> m_versionScratch; // flushGpu's version table before it is copied out
     std::vector<uint32_t> m_versionLists;   // flushGpu's per-primitive version lists (resolveVersionLists)
     std::vector<uint32_t> m_primVersionList; // per queued primitive: its list in m_versionLists, or ~0u

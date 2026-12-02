@@ -125,6 +125,9 @@ namespace
 namespace
 {
     thread_local bool t_onGsWorker = false;
+    // The thread runs with round-to-nearest for good (the GS worker, the replay tool): GsRoundingScope
+    // has nothing to do there.
+    thread_local bool t_gsNearest = false;
 
     // Registers a GIF A+D write can reach whose state the EE observes (CSR/SIGLBLID) or that drive
     // presentation. The producer applies them before queueing; the worker skips them.
@@ -461,6 +464,7 @@ struct GSThreadState
         ThreadNaming::SetCurrentThreadName("GSStream");
         t_onGsWorker = true;
         std::fesetround(FE_TONEAREST);
+        t_gsNearest = true;
         for (;;)
         {
             const uint64_t at = tail.load(std::memory_order_relaxed);
@@ -986,6 +990,7 @@ int GSThreadState::replay(GS &gs, const char *path, int reps)
 
     t_onGsWorker = true; // as on the GS thread: EE-visible registers were applied by the producer
     std::fesetround(FE_TONEAREST);
+    t_gsNearest = true;
     for (int rep = 0; rep < reps; ++rep)
     {
         size_t at = stateAt;
@@ -1314,7 +1319,7 @@ namespace
     // on the renderer's own threads.
     struct GsRoundingScope
     {
-        int previous = std::fegetround();
+        int previous = t_gsNearest ? FE_TONEAREST : std::fegetround();
         GsRoundingScope()
         {
             if (previous != FE_TONEAREST)
@@ -1325,6 +1330,22 @@ namespace
             if (previous != FE_TONEAREST && previous != -1)
                 std::fesetround(previous);
         }
+    };
+
+    // GSRasterBackend::BeginStream/EndStream around a packet.
+    struct BackendStreamLock
+    {
+        GSRasterBackend &backend;
+        explicit BackendStreamLock(GSRasterBackend &b) : backend(b)
+        {
+            backend.BeginStream();
+        }
+        ~BackendStreamLock()
+        {
+            backend.EndStream();
+        }
+        BackendStreamLock(const BackendStreamLock &) = delete;
+        BackendStreamLock &operator=(const BackendStreamLock &) = delete;
     };
 }
 
@@ -1498,6 +1519,7 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     if (!data || sizeBytes < 16 || !m_backend)
         return;
+    BackendStreamLock backendLock(*m_backend);
 
     if (tryProcessNativeImageUploadPacket(data, sizeBytes))
         return;
@@ -1550,7 +1572,20 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
         for (uint32_t i = 0; i < nreg; ++i)
             regs[i] = static_cast<uint8_t>((tagHi >> (i * 4)) & 0xF);
 
-        if (flg == GIF_FMT_PACKED)
+        if (flg == GIF_FMT_PACKED && nreg == 3u && (tagHi & 0xFFFu) == 0x412u && offset + nloop * 48u <= sizeBytes)
+        {
+            // The usual vertex stream, ST RGBAQ XYZ2 per vertex, whole: the register switch folds away.
+            for (uint32_t loop = 0; loop < nloop; ++loop)
+            {
+                const uint8_t *q = data + offset;
+                __builtin_prefetch(q + 512u);
+                writeRegisterPacked(0x02, loadLE64(q), loadLE64(q + 8));
+                writeRegisterPacked(0x01, loadLE64(q + 16), loadLE64(q + 24));
+                writeRegisterPacked(0x04, loadLE64(q + 32), loadLE64(q + 40));
+                offset += 48u;
+            }
+        }
+        else if (flg == GIF_FMT_PACKED)
         {
             for (uint32_t loop = 0; loop < nloop; ++loop)
             {
@@ -1558,6 +1593,8 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
                 {
                     if (offset + 16 > sizeBytes)
                         return;
+                    if ((offset & 63u) == 0u)
+                        __builtin_prefetch(data + offset + 512u); // packets stream from memory another thread wrote
                     uint64_t lo = loadLE64(data + offset);
                     uint64_t hi = loadLE64(data + offset + 8);
                     offset += 16;
@@ -1608,6 +1645,7 @@ bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 
     if (!validatePackedGifPacket(data, sizeBytes))
         return false;
+    BackendStreamLock backendLock(*m_backend);
 
     const bool processed = visitPackedGifPacket(data, sizeBytes, [&](const PackedGifPacketTag &tag)
                                                 {
@@ -1745,7 +1783,7 @@ bool GS::tryProcessNativeImageUploadPacket(const uint8_t *data, uint32_t sizeByt
     return true;
 }
 
-void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
+__attribute__((always_inline)) inline void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
 {
     switch (regDesc)
     {

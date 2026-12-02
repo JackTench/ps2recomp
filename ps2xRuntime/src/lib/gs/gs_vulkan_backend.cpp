@@ -117,6 +117,22 @@ namespace
         }
     }
 
+    // pageExtent as shifts: page width and height are powers of two.
+    void pageShift(uint32_t psm, uint32_t &w, uint32_t &h)
+    {
+        switch (psm)
+        {
+        case GS_PSM_CT16: case GS_PSM_CT16S: case GS_PSM_Z16: case GS_PSM_Z16S:
+            w = 6u; h = 6u; return;
+        case GS_PSM_T8:
+            w = 7u; h = 6u; return;
+        case GS_PSM_T4:
+            w = 7u; h = 7u; return;
+        default:
+            w = 6u; h = 5u; return;
+        }
+    }
+
     float fabsQ(float q)
     {
         return (std::fabs(q) > 1.0e-8f) ? q : 1.0f;
@@ -861,18 +877,20 @@ GSVulkanBackend::PageSet GSVulkanBackend::pagesForRect(uint32_t psm, uint32_t bl
     if (x0 < 0 || y0 < 0 || x1 > 2047 || y1 > 2047)
         return allPages();
     uint32_t pw, ph;
-    pageExtent(psm, pw, ph);
-    const uint32_t basePage = block / 32u;
-    const uint32_t stride = (bw * 64u) / pw;
-    const bool spill = (block % 32u) != 0u;
-    for (uint32_t row = static_cast<uint32_t>(y0) / ph; row <= static_cast<uint32_t>(y1) / ph; ++row)
-        for (uint32_t col = static_cast<uint32_t>(x0) / pw; col <= static_cast<uint32_t>(x1) / pw; ++col)
-        {
-            const uint32_t page = basePage + row * stride + col;
-            s.set(page % kPageCount);
-            if (spill)
-                s.set((page + 1u) % kPageCount);
-        }
+    pageShift(psm, pw, ph);
+    static_assert((kPageCount & (kPageCount - 1u)) == 0u, "page numbers wrap by mask");
+    const uint32_t basePage = block >> 5u;
+    const uint32_t stride = (bw * 64u) >> pw;
+    const uint32_t spill = (block & 31u) != 0u ? 1u : 0u;
+    const uint32_t col0 = static_cast<uint32_t>(x0) >> pw, col1 = static_cast<uint32_t>(x1) >> pw;
+    for (uint32_t row = static_cast<uint32_t>(y0) >> ph; row <= static_cast<uint32_t>(y1) >> ph; ++row)
+    {
+        // A row's pages are consecutive; a base off a page boundary spills into the next one.
+        const uint32_t first = basePage + row * stride + col0;
+        const uint32_t last = basePage + row * stride + col1 + spill;
+        for (uint32_t page = first; page <= last; ++page)
+            s[page & (kPageCount - 1u)] = true;
+    }
     return s;
 }
 
@@ -1015,6 +1033,8 @@ const GSVulkanBackend::StateInfo &GSVulkanBackend::stateInfo(const GSDrawState &
         return si;
     }
     si.valid = true;
+    si.serial = ++m_stateSerial;
+    si.pagesValid = false;
     std::memcpy(&si.key, &state, sizeof(state));
     const auto &ctx = state.context;
     si.ztest = static_cast<uint32_t>((ctx.test >> 17) & 3u);
@@ -1061,6 +1081,8 @@ const GSVulkanBackend::StateInfo &GSVulkanBackend::stateInfo(const GSDrawState &
     st.clut = 0xFFFFFFFFu;
     st.clutSnap = 0xFFFFFFFFu;
     st.clutMode = 0u;
+    pageShift(st.fpsm, si.fpw, si.fph);
+    pageShift(st.zpsm, si.zpw, si.zph);
 
     si.formatFallback = Fallback::None;
     if (!isTargetFormat(st.fpsm))
@@ -1232,16 +1254,40 @@ bool GSVulkanBackend::buildPrimitive(const GSPrimitiveBatch &batch, GpuPrim &p, 
     pages.depthUsed = si.depthUsed;
     pages.target = Rect{p.minX, p.minY, p.maxX, p.maxY};
     pages.drawn = pages.target;
-    if (p.kind == 0u)
+    if (p.kind == 0u && m_layers > 1u) // drawn only matters upscaled
     {
         // The bounds reach a pixel past the last one whose samples (x + 0.5 .. x + 1) can be inside.
         pages.drawn.x1 = std::max(p.minX, std::min(p.maxX, static_cast<int>(std::floor(std::max({p.fx0, p.fx1, p.fx2}) - 0.5f + 1.0f / 32.0f))));
         pages.drawn.y1 = std::max(p.minY, std::min(p.maxY, static_cast<int>(std::floor(std::max({p.fy0, p.fy1, p.fy2}) - 0.5f + 1.0f / 32.0f))));
     }
-    pages.frame = pagesForRect(st.fpsm, st.fbp, st.fbw, p.minX, p.minY, p.maxX, p.maxY);
-    if (pages.depthUsed)
-        pages.depth = pagesForRect(st.zpsm, st.zbp, st.fbw, p.minX, p.minY, p.maxX, p.maxY);
-    if (state.prim.tme && si.texCached && (si.texPages & (pages.frame | pages.depth)).none())
+    {
+        // Consecutive primitives mostly cover the same pages: keep the last page rectangle's sets.
+        StateInfo &cache = m_stateInfo;
+        auto key = [&](uint32_t pw, uint32_t ph)
+        {
+            return static_cast<uint64_t>(static_cast<uint32_t>(p.minX) >> pw) | (static_cast<uint64_t>(static_cast<uint32_t>(p.maxX) >> pw) << 16u) |
+                   (static_cast<uint64_t>(static_cast<uint32_t>(p.minY) >> ph) << 32u) | (static_cast<uint64_t>(static_cast<uint32_t>(p.maxY) >> ph) << 48u);
+        };
+        const bool keyed = p.minX >= 0 && p.minY >= 0 && p.minX <= p.maxX && p.minY <= p.maxY && p.maxX <= 2047 && p.maxY <= 2047;
+        const uint64_t frameKey = keyed ? key(si.fpw, si.fph) : 0u;
+        const uint64_t depthKey = keyed && pages.depthUsed ? key(si.zpw, si.zph) : 0u;
+        if (!keyed || !cache.pagesValid || cache.frameKey != frameKey || cache.depthKey != depthKey)
+        {
+            cache.frame = pagesForRect(st.fpsm, st.fbp, st.fbw, p.minX, p.minY, p.maxX, p.maxY);
+            cache.depth.reset();
+            if (pages.depthUsed)
+                cache.depth = pagesForRect(st.zpsm, st.zbp, st.fbw, p.minX, p.minY, p.maxX, p.maxY);
+            cache.texFast = state.prim.tme && si.texCached && (si.texPages & (cache.frame | cache.depth)).none();
+            cache.depthShare = pages.depthUsed && (cache.frame & cache.depth).any();
+            cache.frameKey = frameKey;
+            cache.depthKey = depthKey;
+            cache.pagesValid = keyed;
+        }
+        pages.frame = cache.frame;
+        pages.depth = cache.depth;
+    }
+    const bool texFast = si.texFast;
+    if (texFast)
     {
         // A small texture apart from the target: every page any primitive of this state can reach
         // (a superset of this primitive's, so only versioning is more conservative). The texel
@@ -1384,14 +1430,14 @@ bool GSVulkanBackend::buildPrimitive(const GSPrimitiveBatch &batch, GpuPrim &p, 
         return true;
     if (si.formatFallback != Fallback::None)
         fallback = si.formatFallback;
-    else if (pages.depthUsed && (pages.frame & pages.depth).any())
+    else if (si.depthShare)
     {
         if (blocksOverlap(st.fpsm, st.fbp, st.fbw, &pages.target, 1, st.zpsm, st.zbp, st.fbw, pages.target))
             fallback = Fallback::TargetOverlap;
         else
             ++m_rescued[0];
     }
-    if (fallback == Fallback::None && state.prim.tme && (pages.texture & (pages.frame | pages.depth)).any())
+    if (fallback == Fallback::None && state.prim.tme && !texFast && (pages.texture & (pages.frame | pages.depth)).any())
     {
         // Sharing pages is common (an effect samples one part of a buffer and draws another); only
         // texels in the blocks the primitive draws make its result depend on drawing order.
@@ -1465,8 +1511,11 @@ void GSVulkanBackend::queuePrimitive(const GpuPrim &primIn, const GpuState &stat
         state.clut = static_cast<uint32_t>(m_batchCluts.size() / 256u - 1u);
     }
 
-    if (m_batchStates.empty() || std::memcmp(&m_batchStates.back(), &state, sizeof(state)) != 0)
+    // state is m_stateInfo's st (buildPrimitive ran just before) with the fields in the key changed.
+    const QueuedStateKey key{m_stateInfo.serial, state.flags, state.clut, state.clutSnap, state.clutMode};
+    if (m_batchStates.empty() || (key != m_lastQueuedState && std::memcmp(&m_batchStates.back(), &state, sizeof(state)) != 0))
         m_batchStates.push_back(state);
+    m_lastQueuedState = key;
     prim.state = static_cast<uint32_t>(m_batchStates.size() - 1u);
 
     const uint32_t index = static_cast<uint32_t>(m_batchPrims.size());
@@ -1588,7 +1637,7 @@ bool GSVulkanBackend::submitPixels(const GSPrimitiveBatch &batch)
         p.rgba0 = px.rgba;
         p.fog = px.fog;
         queuePrimitive(p, st, batch);
-        m_primTexture.resize(m_batchPrims.size());
+        setPrimTexture(PageSet{});
         ++m_pixelsQueued;
         addDrawn(Rect{px.x, px.y, px.x, px.y});
     }
@@ -1599,7 +1648,10 @@ bool GSVulkanBackend::submitPixels(const GSPrimitiveBatch &batch)
 
 void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
 {
-    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    std::unique_lock<std::recursive_mutex> lock(m_mutex, std::defer_lock);
+    if (m_streamThread.load(std::memory_order_relaxed) != streamThreadToken())
+        lock.lock(); // not inside this thread's BeginStream
+
     if (batch.state.prim.type == GS_PRIM_POINT || batch.state.prim.type == GS_PRIM_LINE || batch.state.prim.type == GS_PRIM_LINESTRIP)
     {
         if (submitPixels(batch))
@@ -1651,7 +1703,7 @@ void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
                 state.flags |= F_SNAPSHOT;
                 ++m_snapshotPrims;
                 queuePrimitive(prim, state, batch);
-                m_primTexture.resize(m_batchPrims.size()); // reads the snapshot, never a version
+                setPrimTexture(PageSet{}); // reads the snapshot, never a version
                 m_batchSnapshot |= pages.texture;
                 m_batchWritten |= written;
                 unstamp(written);
@@ -1660,8 +1712,7 @@ void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
             else
             {
                 queuePrimitive(prim, state, batch);
-                m_primTexture.resize(m_batchPrims.size());
-                m_primTexture.back() = pages.texture;
+                setPrimTexture(pages.texture);
                 m_batchWritten |= written;
                 unstamp(written);
                 addDrawn(pages.drawn);
