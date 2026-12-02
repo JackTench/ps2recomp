@@ -324,6 +324,9 @@ GSVulkanBackend::GSVulkanBackend()
     m_gpuClut = !(clut && *clut && *clut != '0');
     const char *merge = std::getenv("PS2X_GS_MERGE");
     m_gpuMerge = !(merge && merge[0] == '0');
+    const char *skip = std::getenv("PS2X_GS_UPLOAD_SKIP");
+    m_uploadSkip = !(skip && skip[0] == '0');
+    m_blockToken.assign(kMemorySize / 256u, 0u);
     m_binCounts.resize(kMaxTiles);
     // PS2X_GS_TEXFAST=<pages>: textures spanning at most this many pages take every page any
     // primitive can reach instead of per-primitive texel bounds (0 = always per primitive).
@@ -883,11 +886,11 @@ bool GSVulkanBackend::addBlocksForRect(BlockSet &blocks, uint32_t psm, uint32_t 
 }
 
 template <typename Fn>
-bool GSVulkanBackend::forEachBlockInRect(uint32_t psm, uint32_t block, uint32_t bw, const Rect &r, Fn &&fn)
+bool GSVulkanBackend::forEachBlockInRect(uint32_t psm, uint32_t block, uint32_t bw, const Rect &r, Fn &&fn, bool gsMemLayout)
 {
     if (r.x1 < r.x0 || r.y1 < r.y0)
         return true;
-    if (r.x0 < 0 || r.y0 < 0 || r.x1 > 2047 || r.y1 > 2047)
+    if (r.x0 < 0 || r.y0 < 0 || (!gsMemLayout && (r.x1 > 2047 || r.y1 > 2047)))
         return false;
     const uint8_t *table;
     uint32_t cols, xorBlock = 0u;
@@ -911,7 +914,7 @@ bool GSVulkanBackend::forEachBlockInRect(uint32_t psm, uint32_t block, uint32_t 
     const uint32_t rows = 32u / cols;
     uint32_t pw, ph;
     pageExtent(psm, pw, ph);
-    if ((bw * 64u) % pw != 0u)
+    if (!gsMemLayout && (bw * 64u) % pw != 0u)
         return false; // a buffer width that is not whole pages: not modelled
     const uint32_t stride = (bw * 64u) / pw;
     const uint32_t blockW = pw / cols, blockH = ph / rows;
@@ -1582,6 +1585,7 @@ bool GSVulkanBackend::submitPixels(const GSPrimitiveBatch &batch)
         addDrawn(Rect{px.x, px.y, px.x, px.y});
     }
     m_batchWritten |= written;
+    unstamp(written);
     return true;
 }
 
@@ -1616,6 +1620,7 @@ void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
                 syncCpuClut();
             m_cpu.Submit(batch);
             markCpuWrite(written);
+            unstamp(written);
         }
         else
         {
@@ -1641,6 +1646,7 @@ void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
                 m_primTexture.resize(m_batchPrims.size()); // reads the snapshot, never a version
                 m_batchSnapshot |= pages.texture;
                 m_batchWritten |= written;
+                unstamp(written);
                 addDrawn(pages.drawn);
             }
             else
@@ -1649,6 +1655,7 @@ void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
                 m_primTexture.resize(m_batchPrims.size());
                 m_primTexture.back() = pages.texture;
                 m_batchWritten |= written;
+                unstamp(written);
                 addDrawn(pages.drawn);
                 m_batchRead |= pages.texture;
             }
@@ -2305,6 +2312,7 @@ void GSVulkanBackend::reportStats()
               << m_flushes[0] << "," << m_flushes[1] << "," << m_flushes[2] << "," << m_flushes[3] << "," << m_flushes[4] << "," << m_flushes[5]
               << "," << m_flushes[6] << " gpuClutLoads=" << m_gpuClutLoads << " cpuClutSyncs=" << m_cpuClutSyncs
               << " mergeUploads=" << m_mergeUploads << " mergedPages=" << m_mergedPages
+              << " uploadChunks=" << m_uploadChunks << " skippedChunks=" << m_skippedChunks << " skippedBytes=" << m_skippedBytes
               << " rescued[target,feedback]=" << m_rescued[0] << "," << m_rescued[1] << " texFastPrims=" << m_texFastPrims << " snapshotPrims=" << m_snapshotPrims
               << " snapshotPages=" << m_snapshotPages << " pixelPrimitives=" << m_pixelPrimitives << " pixels=" << m_pixelsQueued << " versionedUploads=" << m_versionedUploads << " versionPages=" << m_versionPages;
     for (size_t i = 1; i < static_cast<size_t>(Fallback::Count); ++i)
@@ -2393,6 +2401,10 @@ void GSVulkanBackend::Initialize(uint8_t *vram, uint32_t vramSize)
     m_hiresBlocks.fill(0u);
     m_mergePages.reset();
     m_transferMerges = false;
+    std::fill(m_blockToken.begin(), m_blockToken.end(), 0u);
+    m_tokenPages.reset();
+    m_uploadRecords.clear();
+    m_uploadRecord = nullptr;
     if (m_ref)
     {
         std::memcpy(m_refMemory.data(), m_shadowBytes, kMemorySize);
@@ -2503,7 +2515,11 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
         cpuAccess(transferReadPages(), transferWritePages(), Access::TransferSetup);
     m_cpu.BeginTransfer(command);
     if (command.direction == 2u)
+    {
         markCpuWrite(transferWritePages());
+        unstamp(transferWritePages());
+    }
+    beginUploadRecord(command);
     m_transferMerges = m_mask && command.direction == 0u && (transferWritePages() & (m_gpuDirty | m_batchWritten | m_hiresPages)).any();
     if (m_transferMerges)
         m_mask->BeginTransfer(command);
@@ -2511,9 +2527,118 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
         m_ref->BeginTransfer(command);
 }
 
+namespace
+{
+    // 64-bit hash of an upload chunk, four independent lanes so it runs near memory speed.
+    uint64_t hashChunk(const uint8_t *data, uint32_t size)
+    {
+        constexpr uint64_t kMul = 0x9E3779B97F4A7C15ull;
+        uint64_t h[4] = {size * kMul, 0x243F6A8885A308D3ull, 0x13198A2E03707344ull, 0xA4093822299F31D0ull};
+        uint32_t i = 0u;
+        for (; i + 32u <= size; i += 32u)
+            for (int lane = 0; lane < 4; ++lane)
+            {
+                uint64_t w;
+                std::memcpy(&w, data + i + lane * 8u, 8u);
+                h[lane] = (h[lane] ^ w) * kMul;
+                h[lane] ^= h[lane] >> 29;
+            }
+        uint64_t tail = 0u;
+        for (; i < size; ++i)
+        {
+            tail = (tail ^ data[i]) * kMul;
+            tail ^= tail >> 29;
+        }
+        uint64_t r = (h[0] ^ tail) * kMul;
+        for (int lane = 1; lane < 4; ++lane)
+            r = (r ^ h[lane] ^ (h[lane] >> 31)) * kMul;
+        return r ^ (r >> 32);
+    }
+}
+
+void GSVulkanBackend::unstampPages(const PageSet &pages)
+{
+    const PageSet hit = pages & m_tokenPages;
+    for (size_t page = hit._Find_first(); page < kPageCount; page = hit._Find_next(page))
+        std::fill_n(m_blockToken.begin() + page * 32u, 32u, 0u);
+    m_tokenPages &= ~pages;
+}
+
+void GSVulkanBackend::beginUploadRecord(const GSTransferCommand &command)
+{
+    m_uploadRecord = nullptr;
+    if (!m_uploadSkip || command.direction != 0u)
+        return;
+    const auto &t = command;
+    if (t.trxreg.rrw == 0u || t.trxreg.rrh == 0u)
+        return;
+    const uint32_t bw = std::max<uint32_t>(t.bitbltbuf.dbw, 1u);
+    const Rect rect{static_cast<int>(t.trxpos.dsax), static_cast<int>(t.trxpos.dsay), static_cast<int>(t.trxpos.dsax + t.trxreg.rrw) - 1,
+                    static_cast<int>(t.trxpos.dsay + t.trxreg.rrh) - 1};
+    m_uploadBlocks.clear();
+    const uint32_t blockMask = static_cast<uint32_t>(m_blockToken.size()) - 1u;
+    if (!forEachBlockInRect(t.bitbltbuf.dpsm, t.bitbltbuf.dbp, bw, rect, [&](uint32_t b) { m_uploadBlocks.push_back(b & blockMask); }, true))
+    {
+        unstamp(transferWritePages()); // a format without a block table: untracked write
+        return;
+    }
+    if (m_uploadRecords.size() > (1u << 16))
+        m_uploadRecords.clear(); // stamps stay but name no record any more
+    const UploadKey key{static_cast<uint64_t>(t.bitbltbuf.dpsm) | static_cast<uint64_t>(t.bitbltbuf.dbp) << 8 | static_cast<uint64_t>(bw) << 24 |
+                            static_cast<uint64_t>(t.trxpos.dsax) << 32 | static_cast<uint64_t>(t.trxpos.dsay) << 48,
+                        static_cast<uint64_t>(t.trxreg.rrw) | static_cast<uint64_t>(t.trxreg.rrh) << 32};
+    UploadRecord &record = m_uploadRecords[key];
+    bool resident = record.token != 0u;
+    for (uint32_t b : m_uploadBlocks)
+        if (m_blockToken[b] != record.token)
+        {
+            resident = false;
+            break;
+        }
+    m_uploadPrev.clear();
+    if (resident)
+        m_uploadPrev.swap(record.chunks);
+    m_uploadNext = resident ? 0u : ~size_t{0};
+    record.chunks.clear();
+    record.token = ++m_nextToken;
+    for (uint32_t b : m_uploadBlocks)
+    {
+        m_blockToken[b] = record.token;
+        m_tokenPages.set(b / 32u);
+    }
+    m_uploadRecord = &record;
+}
+
+bool GSVulkanBackend::skipUploadChunk(const uint8_t *data, uint32_t sizeBytes)
+{
+    if (!data || sizeBytes == 0u || m_transfer.direction != 0u)
+        return false;
+    const uint64_t h = hashChunk(data, sizeBytes);
+    m_uploadRecord->chunks.push_back(h);
+    ++m_uploadChunks;
+    if (m_uploadNext < m_uploadPrev.size() && m_uploadPrev[m_uploadNext] == h)
+    {
+        ++m_uploadNext;
+        ++m_skippedChunks;
+        m_skippedBytes += sizeBytes;
+        return true;
+    }
+    m_uploadNext = ~size_t{0};
+    return false;
+}
+
 void GSVulkanBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
 {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    if (m_uploadRecord && skipUploadChunk(data, sizeBytes))
+    {
+        m_cpu.SkipImage(data, sizeBytes);
+        if (m_transferMerges)
+            m_mask->SkipImage(data, sizeBytes);
+        if (m_ref)
+            m_ref->UploadImage(data, sizeBytes);
+        return;
+    }
     const PageSet write = m_transfer.direction == 0u ? transferWritePages() : PageSet{};
     if (m_gpuVersioning)
         versionSampledPages(write);
@@ -2742,6 +2867,7 @@ bool GSVulkanBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
     cpuAccess({}, write, Access::Clear);
     const bool cleared = m_cpu.ClearFramebuffer(context, rgba);
     markCpuWrite(write);
+    unstamp(write);
     if (m_ref)
         m_ref->ClearFramebuffer(context, rgba);
     return cleared;
@@ -2773,6 +2899,7 @@ void GSVulkanBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32
     cpuAccess(allPages(), allPages());
     m_cpu.WriteVram(psm, base, bw, x, y, value);
     markCpuWrite(allPages());
+    unstamp(allPages());
     if (m_ref)
         m_ref->WriteVram(psm, base, bw, x, y, value);
 }

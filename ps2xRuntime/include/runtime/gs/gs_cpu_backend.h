@@ -52,6 +52,9 @@ public:
     void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) override;
     void BeginTransfer(const GSTransferCommand &command) override;
     void UploadImage(const uint8_t *data, uint32_t sizeBytes) override;
+    // Advances the current host-to-local transfer over sizeBytes of data as UploadImage would, without
+    // writing local memory (the caller knows memory already holds it).
+    void SkipImage(const uint8_t *data, uint32_t sizeBytes);
 
     void Flush() override;
     void TextureFlush() override;
@@ -349,6 +352,7 @@ private:
     // straddle two of them, so the leading bytes of a split pixel wait here for the rest.
     std::array<uint8_t, 4> m_uploadCarry{};
     uint32_t m_uploadCarryBytes = 0;
+    bool m_skipWrites = false; // UploadImageNow only advances the transfer (SkipImage)
 
     // Primitives that touch disjoint memory from each other's texture reads are batched and rasterized by
     // row bands on worker threads; anything that reads or writes VRAM otherwise flushes the batch first.

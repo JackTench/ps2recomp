@@ -32,6 +32,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 class GSVulkanBackend final : public GSRasterBackend
@@ -275,7 +276,10 @@ private:
     // Adds the blocks of a rectangle; false when the layout is not modelled (callers then assume overlap).
     static bool addBlocksForRect(BlockSet &blocks, uint32_t psm, uint32_t block, uint32_t bw, const Rect &rect);
     template <typename Fn>
-    static bool forEachBlockInRect(uint32_t psm, uint32_t block, uint32_t bw, const Rect &rect, Fn &&fn);
+    // gsMemLayout: the blocks GSMem's writers touch for any buffer width (rows of floor(bw * 64 /
+    // page width) pages) and any position (wrapping at the end of memory), instead of failing where
+    // the layout is not whole pages or leaves the 2048x2048 space.
+    static bool forEachBlockInRect(uint32_t psm, uint32_t block, uint32_t bw, const Rect &rect, Fn &&fn, bool gsMemLayout = false);
     // Whether two rectangles of local memory share a block, given that they share a page.
     bool blocksOverlap(uint32_t psmA, uint32_t blockA, uint32_t bwA, const Rect *a, int na, uint32_t psmB, uint32_t blockB,
                        uint32_t bwB, const Rect &b);
@@ -420,6 +424,48 @@ private:
     std::vector<uint32_t> m_tileScratch, m_tilePrimScratch; // flushGpu's records before they are copied out
 
     GSTransferCommand m_transfer{};
+
+    // Redundant uploads (PS2X_GS_UPLOAD_SKIP=0: off). LCS sends the same textures to the same place
+    // over and over (its texture cache cycles through local memory). Each host-to-local transfer
+    // stamps a fresh token on every block it writes; any other write to a page (draws, clears,
+    // local-to-local transfers, CPU writes) clears the stamps of the page. A transfer with the same
+    // format, position and size as an earlier one whose blocks all still carry its stamp finds
+    // memory holding what that one wrote: while its chunks match the earlier transfer's chunks
+    // (size and hash, in order) they only advance the transfer, with no swizzle, versioning, merge
+    // or dirty marking. The first chunk that differs is written as usual, and so is the rest.
+    struct UploadKey
+    {
+        uint64_t a = 0, b = 0;
+        bool operator==(const UploadKey &o) const { return a == o.a && b == o.b; }
+    };
+    struct UploadKeyHash
+    {
+        size_t operator()(const UploadKey &k) const noexcept { return static_cast<size_t>((k.a * 0x9E3779B97F4A7C15ull) ^ (k.b * 0xC2B2AE3D27D4EB4Full)); }
+    };
+    struct UploadRecord
+    {
+        uint64_t token = 0;
+        std::vector<uint64_t> chunks; // hash of each UploadImage chunk, size folded in
+    };
+    bool m_uploadSkip = true;
+    std::vector<uint64_t> m_blockToken; // per block: the transfer that last wrote it, 0 = anything else
+    PageSet m_tokenPages;               // pages with a stamped block
+    uint64_t m_nextToken = 0;
+    std::unordered_map<UploadKey, UploadRecord, UploadKeyHash> m_uploadRecords;
+    UploadRecord *m_uploadRecord = nullptr; // the current transfer's record, rebuilt as chunks arrive
+    std::vector<uint64_t> m_uploadPrev;     // chunks of the earlier transfer memory still holds
+    std::vector<uint32_t> m_uploadBlocks;
+    size_t m_uploadNext = 0;     // chunks matched so far; ~0 after a mismatch
+    uint64_t m_uploadChunks = 0, m_skippedChunks = 0, m_skippedBytes = 0;
+    void beginUploadRecord(const GSTransferCommand &command);
+    bool skipUploadChunk(const uint8_t *data, uint32_t sizeBytes); // true: memory already holds it
+    // A write other than a tracked upload reaches these pages.
+    void unstamp(const PageSet &pages)
+    {
+        if ((pages & m_tokenPages).any())
+            unstampPages(pages);
+    }
+    void unstampPages(const PageSet &pages);
 
     // PS2X_GS_VERIFY reference.
     bool m_verify = false;
