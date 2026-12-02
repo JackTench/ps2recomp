@@ -177,6 +177,7 @@ void GSVulkanBackend::submitOpen()
 {
     if (!m_open)
         return;
+    recordStagedVersions(*m_open);
     if (m_gpuTiming)
         vkCmdWriteTimestamp(m_open->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_queryPool,
                             static_cast<uint32_t>(m_open - m_slots) * kSlotQueries + kSlotQueries - 1u);
@@ -1816,7 +1817,7 @@ void GSVulkanBackend::flushGpu(FlushReason reason)
     if (slot->primsUsed + m_batchPrims.size() > kSlotPrims || slot->statesUsed + m_batchStates.size() > kSlotStates ||
         slot->clutsUsed + m_batchCluts.size() / 256u > kSlotCluts || slot->tilesUsed + activeTiles > kSlotTiles ||
         slot->tilePrimsUsed + m_binPairs.size() > kSlotTilePrims ||
-        slot->stagingPagesUsed + stagingPages + m_versions.size() > kSlotStagingPages ||
+        slot->stagingPagesUsed + stagingPages > kSlotStagingPages ||
         slot->versionsUsed + versionWords > kSlotVersionWords ||
         slot->clutLoadsUsed + m_batchClutLoads.size() / 8u > kSlotClutLoads ||
         slot->clutSnapshotsUsed + m_batchClutLoads.size() / 8u + 1u > kSlotClutSnapshots ||
@@ -1923,20 +1924,9 @@ void GSVulkanBackend::flushGpu(FlushReason reason)
         ++slot->stagingPagesUsed;
     }
 
-    // This segment's versions: their pages after the uploads.
-    if (versioned)
-    {
-        auto *staging = static_cast<uint8_t *>(slot->staging.mapped);
-        for (size_t v = 0; v < m_versions.size(); ++v)
-        {
-            if (m_versions[v].data == kGpuVersion)
-                continue; // copied on the GPU (m_gpuVersionCopies)
-            const VkDeviceSize src = static_cast<VkDeviceSize>(slot->stagingPagesUsed) * kPageSize;
-            std::memcpy(staging + src, m_versionData.data() + static_cast<size_t>(m_versions[v].data) * kPageSize, kPageSize);
-            uploads.push_back({src, kMemorySize + static_cast<VkDeviceSize>(v) * kPageSize, kPageSize});
-            ++slot->stagingPagesUsed;
-        }
-    }
+    // This segment's versions taken from the shadow, staged as they were taken (versionSampledPages).
+    uploads.insert(uploads.end(), m_stagedVersionCopies.begin(), m_stagedVersionCopies.end());
+    m_stagedVersionCopies.clear();
     replicateToLayers(uploads, false); // the same pages in every layer
 
     VkCommandBuffer cmd = slot->cmd;
@@ -2064,7 +2054,7 @@ void GSVulkanBackend::flushGpu(FlushReason reason)
     m_haveLastClut = false;
     m_epoch = 0u;
     m_versions.clear();
-    m_versionData.clear();
+    m_stagedVersionCopies.clear();
     m_versionedPages.reset();
     m_primTexture.clear();
     m_gpuVersionCopies.clear(); // recorded above
@@ -2097,6 +2087,18 @@ void GSVulkanBackend::recordGpuVersionCopies(VkCommandBuffer cmd)
     replicateToLayers(m_gpuVersionCopies, true);
     vkCmdCopyBuffer(cmd, m_vram.buffer, m_vram.buffer, static_cast<uint32_t>(m_gpuVersionCopies.size()), m_gpuVersionCopies.data());
     m_gpuVersionCopies.clear();
+}
+
+void GSVulkanBackend::recordStagedVersions(Slot &slot)
+{
+    if (m_stagedVersionCopies.empty())
+        return;
+    // Into the version area, which the slot's earlier segments may still read.
+    fullBarrier(slot.cmd);
+    replicateToLayers(m_stagedVersionCopies, false);
+    vkCmdCopyBuffer(slot.cmd, slot.staging.buffer, m_vram.buffer, static_cast<uint32_t>(m_stagedVersionCopies.size()), m_stagedVersionCopies.data());
+    fullBarrier(slot.cmd);
+    m_stagedVersionCopies.clear();
 }
 
 void GSVulkanBackend::flushMerges()
@@ -2271,8 +2273,17 @@ void GSVulkanBackend::versionSampledPages(const PageSet &write)
         }
         else
         {
-            m_versions.push_back({static_cast<uint32_t>(page), m_epoch, static_cast<uint32_t>(m_versionData.size() / kPageSize)});
-            m_versionData.insert(m_versionData.end(), m_shadowBytes + page * kPageSize, m_shadowBytes + (page + 1u) * kPageSize);
+            Slot *slot = &openSlot();
+            if (slot->stagingPagesUsed + 1u > kSlotStagingPages)
+            {
+                submitOpen(); // records the versions staged so far
+                slot = &openSlot();
+            }
+            const VkDeviceSize src = static_cast<VkDeviceSize>(slot->stagingPagesUsed) * kPageSize;
+            std::memcpy(static_cast<uint8_t *>(slot->staging.mapped) + src, m_shadowBytes + page * kPageSize, kPageSize);
+            ++slot->stagingPagesUsed;
+            m_stagedVersionCopies.push_back({src, kMemorySize + static_cast<VkDeviceSize>(v) * kPageSize, kPageSize});
+            m_versions.push_back({static_cast<uint32_t>(page), m_epoch, kCpuVersion});
         }
     }
     m_versionedPages |= sampled;
@@ -2479,7 +2490,7 @@ void GSVulkanBackend::Initialize(uint8_t *vram, uint32_t vramSize)
     m_batchSnapshot.reset();
     m_epoch = 0u;
     m_versions.clear();
-    m_versionData.clear();
+    m_stagedVersionCopies.clear();
     m_gpuVersionCopies.clear();
     m_versionedPages.reset();
     m_primTexture.clear();

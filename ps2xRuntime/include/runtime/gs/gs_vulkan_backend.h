@@ -367,9 +367,9 @@ private:
     struct VersionEntry
     {
         uint32_t page, epochEnd;
-        uint32_t data; // its page in m_versionData, or kGpuVersion: copied from the GPU's page
+        uint32_t data; // kCpuVersion: staged from the shadow, or kGpuVersion: copied from the GPU's page
     };
-    static constexpr uint32_t kGpuVersion = 0xFFFFFFFFu;
+    static constexpr uint32_t kGpuVersion = 0xFFFFFFFFu, kCpuVersion = 0u;
     // Versions of pages the GPU owns are copied on the GPU (local memory to the version area), in
     // stream order: recorded before the next command that changes local memory.
     std::vector<VkBufferCopy> m_gpuVersionCopies;
@@ -378,8 +378,11 @@ private:
     void flushMerges();
     bool m_gpuVersioning = true;
     uint32_t m_epoch = 0;
-    std::vector<VersionEntry> m_versions;  // in creation order; m_versionData holds their pages
-    std::vector<uint8_t> m_versionData;
+    std::vector<VersionEntry> m_versions; // in creation order
+    // Versions taken from the shadow go straight into the open slot's staging; their copies into the
+    // version area are recorded with the segment's uploads, or before the slot is submitted earlier.
+    std::vector<VkBufferCopy> m_stagedVersionCopies;
+    void recordStagedVersions(Slot &slot);
     PageSet m_versionedPages;
     std::vector<PageSet> m_primTexture;    // per queued primitive: the texture pages it samples
     std::vector<uint32_t> m_versionScratch; // flushGpu's version table before it is copied out
