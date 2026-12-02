@@ -410,9 +410,13 @@ private:
     // the upload writes the shadow as usual, m_mask runs the same transfer over m_maskMemory with
     // all-ones data so the bits it wrote are known exactly (nibbles for 4-bit formats, 24 of 32 bits
     // for CT24), and the GPU merges data under that mask into the page before anything reads it
-    // (applyMerges: at the next segment, or before a download). The pages stay GPU-owned. Avoided a
-    // download per texture upload into the pages LCS draws its palettes in. PS2X_GS_MERGE=0: off.
-    bool m_gpuMerge = true;
+    // (applyMerges: at the next segment, or before a download). The pages stay GPU-owned.
+    // Only upscaled by default (the layers keep the pixels drawn there upscaled): at 1x, downloading
+    // the page once costs less than merging every later upload into it while it stays GPU-owned
+    // (LCS draws into its texture pages every frame, then uploads there for the rest of it). Riot
+    // replay 2026-12-02: 20.4 -> 18.0 ms/vblank without merges. PS2X_GS_MERGE=0/1 forces it.
+    bool m_gpuMerge = false;
+    int m_gpuMergeForced = -1;
     bool m_transferMerges = false; // the current host-to-local transfer runs through m_mask
     std::unique_ptr<GSCpuBackend> m_mask;
     std::vector<uint8_t> m_maskMemory, m_ones;

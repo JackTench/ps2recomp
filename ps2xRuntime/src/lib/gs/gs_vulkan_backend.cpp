@@ -328,8 +328,8 @@ GSVulkanBackend::GSVulkanBackend()
     m_gpuVersioning = !(versions && versions[0] == '0');
     const char *clut = std::getenv("PS2X_GS_CLUT_CPU");
     m_gpuClut = !(clut && *clut && *clut != '0');
-    const char *merge = std::getenv("PS2X_GS_MERGE");
-    m_gpuMerge = !(merge && merge[0] == '0');
+    if (const char *merge = std::getenv("PS2X_GS_MERGE"); merge && *merge)
+        m_gpuMergeForced = merge[0] == '0' ? 0 : 1;
     const char *skip = std::getenv("PS2X_GS_UPLOAD_SKIP");
     m_uploadSkip = !(skip && skip[0] == '0');
     m_blockToken.assign(kMemorySize / 256u, 0u);
@@ -675,6 +675,7 @@ bool GSVulkanBackend::Create(std::string &error)
     std::memset(m_debug.mapped, 0, 16);
     m_cpu.SetAsync(false);
     m_cpu.Initialize(m_shadowBytes, kMemorySize);
+    m_gpuMerge = m_gpuMergeForced >= 0 ? m_gpuMergeForced != 0 : m_layers > 1u;
     if (m_gpuMerge)
     {
         m_mask = std::make_unique<GSCpuBackend>();
