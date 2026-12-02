@@ -65,6 +65,13 @@ if(PS2X_IS_ARM_TARGET)
     endif()
 endif()
 
+# Some toolchains (Arch's clang and GCC, Ubuntu's GCC) turn on -fstack-protector-strong by default:
+# a canary check in every function with a local array, which costs the GS/VU hot paths ~1.5%.
+option(PS2X_STACK_PROTECTOR "Keep the toolchain's default stack protector" OFF)
+if(NOT PS2X_STACK_PROTECTOR AND (CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU") AND NOT MSVC)
+    add_compile_options(-fno-stack-protector)
+endif()
+
 if(PS2X_BUILD_RECOMP)
     add_subdirectory("ps2xRecomp")
 endif()
