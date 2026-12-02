@@ -51,7 +51,13 @@ namespace
     constexpr uint32_t kSlotStagingPages = 1024u;
     // Per segment with versions: (first, count) per page, then (epochEnd, slot) per version.
     constexpr uint32_t kVersionTableWords = 2u * 512u + 2u * 512u;
-    constexpr uint32_t kSlotVersionWords = 16u * kVersionTableWords;
+    // Per versioned primitive, after the table (GSVulkanBackend::resolveVersionLists): the entry
+    // count, then page | version << 16 per page it reads from a version; or kVersionSearch then its
+    // epoch (the shader searches the table). Consecutive primitives share equal lists.
+    constexpr uint32_t kVersionSearch = 0x80000000u;
+    constexpr uint32_t kMaxVersionListEntries = 15u;
+    constexpr uint32_t kMaxSegmentListWords = 2u * kMaxPrims; // search lists need at most 2 words per primitive
+    constexpr uint32_t kSlotVersionWords = 16u * kVersionTableWords + 2u * kMaxSegmentListWords;
     constexpr uint32_t kTableEntries = 45056u;
     // GPU CLUT loads: per segment, and per slot (loads; snapshots = loads + one per segment).
     constexpr uint32_t kMaxClutLoads = 512u;
@@ -1770,13 +1776,47 @@ void GSVulkanBackend::flushGpu(FlushReason reason)
     const uint32_t activeTiles = static_cast<uint32_t>(m_binTiles.size());
     const uint32_t stagingPages = static_cast<uint32_t>(m_cpuDirty.count());
 
+    // This segment's versions: the table, (first, count) per page then (epochEnd, slot) per version,
+    // grouped by page in creation (so epoch) order; and from it each primitive's version list.
+    const bool versioned = !m_versions.empty();
+    bool versionTable = false;
+    if (versioned)
+    {
+        m_versionScratch.assign(kVersionTableWords, 0u);
+        uint32_t *pageInfo = m_versionScratch.data();
+        uint32_t *entries = pageInfo + 2u * kPageCount;
+        for (const VersionEntry &e : m_versions)
+            ++pageInfo[e.page * 2u + 1u];
+        uint32_t next = 0u;
+        for (uint32_t page = 0; page < kPageCount; ++page)
+        {
+            pageInfo[page * 2u] = next;
+            next += pageInfo[page * 2u + 1u];
+            pageInfo[page * 2u + 1u] = 0u; // refilled below as the write cursor
+        }
+        for (size_t v = 0; v < m_versions.size(); ++v)
+        {
+            const VersionEntry &e = m_versions[v];
+            const uint32_t at = pageInfo[e.page * 2u] + pageInfo[e.page * 2u + 1u]++;
+            entries[at * 2u] = e.epochEnd;
+            entries[at * 2u + 1u] = static_cast<uint32_t>(v);
+        }
+        bool searched = resolveVersionLists(false);
+        if (m_versionLists.size() > kMaxSegmentListWords)
+            searched = resolveVersionLists(true);
+        versionTable = searched || !m_batchClutLoads.empty(); // CLUT loads search it too
+    }
+    else
+        m_versionLists.clear();
+    const uint32_t versionWords = (versionTable ? kVersionTableWords : 0u) + static_cast<uint32_t>(m_versionLists.size());
+
     // This segment's records go at the end of the open slot's; a full slot is submitted first.
     Slot *slot = &openSlot();
     if (slot->primsUsed + m_batchPrims.size() > kSlotPrims || slot->statesUsed + m_batchStates.size() > kSlotStates ||
         slot->clutsUsed + m_batchCluts.size() / 256u > kSlotCluts || slot->tilesUsed + activeTiles > kSlotTiles ||
         slot->tilePrimsUsed + m_binPairs.size() > kSlotTilePrims ||
         slot->stagingPagesUsed + stagingPages + m_versions.size() > kSlotStagingPages ||
-        (!m_versions.empty() && slot->versionsUsed + kVersionTableWords > kSlotVersionWords) ||
+        slot->versionsUsed + versionWords > kSlotVersionWords ||
         slot->clutLoadsUsed + m_batchClutLoads.size() / 8u > kSlotClutLoads ||
         slot->clutSnapshotsUsed + m_batchClutLoads.size() / 8u + 1u > kSlotClutSnapshots ||
         slot->mergesUsed + m_mergePages.count() > kSlotMerges)
@@ -1824,13 +1864,23 @@ void GSVulkanBackend::flushGpu(FlushReason reason)
     std::memcpy(static_cast<uint32_t *>(slot->tilePrims.mapped) + tilePrimBase, m_tilePrimScratch.data(),
                 m_tilePrimScratch.size() * sizeof(uint32_t));
 
-    const bool versioned = !m_versions.empty();
+    // The version table, then the primitives' lists (their offsets become absolute).
+    uint32_t versionBase = 0u;
+    if (versionWords != 0u)
+    {
+        versionBase = slot->versionsUsed;
+        auto *versionWordsOut = static_cast<uint32_t *>(slot->versions.mapped) + versionBase;
+        if (versionTable)
+            std::memcpy(versionWordsOut, m_versionScratch.data(), kVersionTableWords * 4u);
+        std::memcpy(versionWordsOut + (versionTable ? kVersionTableWords : 0u), m_versionLists.data(), m_versionLists.size() * 4u);
+        slot->versionsUsed += versionWords;
+    }
+    const uint32_t listBase = versionBase + (versionTable ? kVersionTableWords : 0u);
     for (size_t i = 0; i < m_batchPrims.size(); ++i)
     {
         GpuPrim &prim = m_batchPrims[i];
         prim.state += stateBase;
-        if (versioned && i < m_primTexture.size() && (m_primTexture[i] & m_versionedPages).any())
-            prim.epoch |= 0x80000000u;
+        prim.epoch = versioned && i < m_primVersionList.size() && m_primVersionList[i] != ~0u ? 0x80000000u | (listBase + m_primVersionList[i]) : 0u;
     }
     std::memcpy(static_cast<GpuPrim *>(slot->prims.mapped) + primBase, m_batchPrims.data(), m_batchPrims.size() * sizeof(GpuPrim));
     // CLUT loads: snapshot k of the segment is the CLUT after its first k loads. Without loads the
@@ -1872,10 +1922,7 @@ void GSVulkanBackend::flushGpu(FlushReason reason)
         ++slot->stagingPagesUsed;
     }
 
-    // This segment's versions: their pages after the uploads, and the table the shader searches,
-    // (first, count) per page then (epochEnd, slot) per version, grouped by page in creation (so
-    // epoch) order.
-    uint32_t versionBase = 0u;
+    // This segment's versions: their pages after the uploads.
     if (versioned)
     {
         auto *staging = static_cast<uint8_t *>(slot->staging.mapped);
@@ -1888,28 +1935,6 @@ void GSVulkanBackend::flushGpu(FlushReason reason)
             uploads.push_back({src, kMemorySize + static_cast<VkDeviceSize>(v) * kPageSize, kPageSize});
             ++slot->stagingPagesUsed;
         }
-        m_versionScratch.assign(kVersionTableWords, 0u);
-        uint32_t *pageInfo = m_versionScratch.data();
-        uint32_t *entries = pageInfo + 2u * kPageCount;
-        for (const VersionEntry &e : m_versions)
-            ++pageInfo[e.page * 2u + 1u];
-        uint32_t next = 0u;
-        for (uint32_t page = 0; page < kPageCount; ++page)
-        {
-            pageInfo[page * 2u] = next;
-            next += pageInfo[page * 2u + 1u];
-            pageInfo[page * 2u + 1u] = 0u; // refilled below as the write cursor
-        }
-        for (size_t v = 0; v < m_versions.size(); ++v)
-        {
-            const VersionEntry &e = m_versions[v];
-            const uint32_t at = pageInfo[e.page * 2u] + pageInfo[e.page * 2u + 1u]++;
-            entries[at * 2u] = e.epochEnd;
-            entries[at * 2u + 1u] = static_cast<uint32_t>(v);
-        }
-        versionBase = slot->versionsUsed;
-        std::memcpy(static_cast<uint32_t *>(slot->versions.mapped) + versionBase, m_versionScratch.data(), kVersionTableWords * 4u);
-        slot->versionsUsed += kVersionTableWords;
     }
     replicateToLayers(uploads, false); // the same pages in every layer
 
@@ -2155,6 +2180,71 @@ void GSVulkanBackend::cpuAccess(const PageSet &read, const PageSet &write, Acces
         flushGpu(FlushReason::CpuAccess);
     }
     download(touched & ~merged);
+}
+
+// Each primitive that samples versioned pages gets its list in m_versionLists (m_primVersionList[i]):
+// for every such page, the first version with epochEnd >= the primitive's epoch (pages with none are
+// read from local memory and left out; a primitive with none reads no versions). Consecutive
+// primitives with the same epoch and versioned pages share a list. With search (or for a primitive
+// with too many entries) the list asks the shader to search the table by epoch instead (2 words per
+// list, so a segment's lists always fit in kMaxSegmentListWords). Returns whether any list does.
+bool GSVulkanBackend::resolveVersionLists(bool search)
+{
+    const uint32_t *pageInfo = m_versionScratch.data();
+    const uint32_t *entries = pageInfo + 2u * kPageCount;
+    m_versionLists.clear();
+    m_primVersionList.assign(m_batchPrims.size(), ~0u);
+    bool searched = false;
+    uint32_t lastEpoch = 0u, lastList = ~0u;
+    PageSet lastPages;
+    const size_t prims = std::min(m_batchPrims.size(), m_primTexture.size());
+    for (size_t i = 0; i < prims; ++i)
+    {
+        const PageSet pages = m_primTexture[i] & m_versionedPages;
+        if (pages.none())
+            continue;
+        const uint32_t epoch = m_batchPrims[i].epoch;
+        if (epoch != lastEpoch || pages != lastPages)
+        {
+            lastEpoch = epoch;
+            lastPages = pages;
+            lastList = static_cast<uint32_t>(m_versionLists.size());
+            m_versionLists.push_back(0u);
+            if (!search)
+                for (size_t page = pages._Find_first(); page < kPageCount; page = pages._Find_next(page))
+                {
+                    // Versions of a page are in epoch order: binary search for the first one still valid.
+                    uint32_t lo = pageInfo[page * 2u], hi = lo + pageInfo[page * 2u + 1u];
+                    while (lo < hi)
+                    {
+                        const uint32_t mid = (lo + hi) / 2u;
+                        if (entries[mid * 2u] >= epoch)
+                            hi = mid;
+                        else
+                            lo = mid + 1u;
+                    }
+                    if (lo < pageInfo[page * 2u] + pageInfo[page * 2u + 1u])
+                        m_versionLists.push_back(static_cast<uint32_t>(page) | (entries[lo * 2u + 1u] << 16u));
+                }
+            const uint32_t count = static_cast<uint32_t>(m_versionLists.size()) - lastList - 1u;
+            if (search || count > kMaxVersionListEntries)
+            {
+                m_versionLists.resize(lastList);
+                m_versionLists.push_back(kVersionSearch);
+                m_versionLists.push_back(epoch);
+                searched = true;
+            }
+            else if (count == 0u)
+            {
+                m_versionLists.resize(lastList); // reads local memory only
+                lastList = ~0u;
+            }
+            else
+                m_versionLists[lastList] = count;
+        }
+        m_primVersionList[i] = lastList;
+    }
+    return searched;
 }
 
 void GSVulkanBackend::versionSampledPages(const PageSet &write)

@@ -112,7 +112,8 @@ private:
         uint32_t fog;
         float s0, s1, s2, t0, t1, t2, q0, q1, q2;
         uint32_t uv0, uv1, uv2;
-        // Texture version epoch (see m_versions); bit 31: some texture page it samples has versions.
+        // Texture version epoch (see m_versions) while queued. At flush, bit 31: the primitive reads
+        // versions, low bits: where its version list starts in the slot's versions buffer.
         uint32_t epoch;
     };
     static_assert(sizeof(GpuPrim) == 184u, "GpuPrim must match gs_raster.comp's Prim (std430)");
@@ -359,7 +360,9 @@ private:
     // taken just before the upload, valid for primitives of epochs <= epochEnd (the epoch advances at
     // each such upload). At flush the versions are copied into an area after the 4 MiB of local
     // memory and the shader redirects a flagged primitive's texel reads of a versioned page to the
-    // first version whose epochEnd >= its epoch. PS2X_GS_VERSIONS=0 cuts instead.
+    // first version whose epochEnd >= its epoch. The host resolves that per primitive at flush: a
+    // short list of (page, version) the shader scans (or, rarely, a request to search the table by
+    // epoch). PS2X_GS_VERSIONS=0 cuts instead.
     static constexpr uint32_t kVersionSlots = 512u;
     struct VersionEntry
     {
@@ -380,6 +383,9 @@ private:
     PageSet m_versionedPages;
     std::vector<PageSet> m_primTexture;    // per queued primitive: the texture pages it samples
     std::vector<uint32_t> m_versionScratch; // flushGpu's version table before it is copied out
+    std::vector<uint32_t> m_versionLists;   // flushGpu's per-primitive version lists (resolveVersionLists)
+    std::vector<uint32_t> m_primVersionList; // per queued primitive: its list in m_versionLists, or ~0u
+    bool resolveVersionLists(bool search);
     uint64_t m_versionedUploads = 0, m_versionPages = 0;
     // Keeps the batch going through an upload into sampled pages, when it can (see m_versions).
     void versionSampledPages(const PageSet &write);

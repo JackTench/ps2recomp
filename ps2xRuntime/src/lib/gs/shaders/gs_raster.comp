@@ -35,7 +35,7 @@ struct Prim
     uint fog; // fog0 | fog1 << 8 | fog2 << 16
     float s0, s1, s2, t0, t1, t2, q0, q1, q2;
     uint uv0, uv1, uv2; // u | v << 16
-    uint epoch; // texture version epoch; bit 31: a texture page it samples has versions
+    uint epoch; // bit 31: it reads texture versions, from the list at versions[epoch & 0x7FFFFFFF]
 };
 layout(std430, set = 0, binding = 2) readonly buffer Prims { Prim prims[]; };
 
@@ -67,8 +67,11 @@ layout(std430, set = 0, binding = 7) buffer Debug { uint dbgCount; uint dbgPad0,
 layout(std430, set = 0, binding = 8) readonly buffer Snapshot { uint snapshot[]; };
 // Texture page versions of this segment (GSVulkanBackend::m_versions): (first, count) per page at
 // pc.versionBase, then (epochEnd, slot) per version; version pages live after local memory in vram.
+// Versioned primitives' lists (GSVulkanBackend::resolveVersionLists) are in the same buffer: the entry
+// count, then page | slot << 16 per entry; or kVersionSearch, then the epoch to search the table for.
 layout(std430, set = 0, binding = 9) readonly buffer Versions { uint versions[]; };
 const uint kVersionWords = (4u << 20) >> 2u;
+const uint kVersionSearch = 0x80000000u;
 // The GS CLUT buffer (512 16-bit entries) as words i | i + 256 << 16: after each CLUT load of the
 // slot's segments (written by the CLUT pass, gs_clut), and as it is now (after the last pass).
 layout(std430, set = 0, binding = 10) buffer ClutSnapshots { uint clutSnapshots[]; };
@@ -102,7 +105,8 @@ uint g_layer = 0u;      // the layer this invocation draws
 uint g_layerBase = 0u;  // g_layer * kLayerWords
 uint g_texLayer = 0u;   // the layer a texel read goes to
 float g_sampleX = 0.5, g_sampleY = 0.5; // sample position within the pixel
-uint g_epoch = 0u;
+uint g_epoch = 0u;       // CLUT pass: the load's epoch
+uint g_versionList = 0u; // raster: the primitive's version list
 bool g_versioned = false;
 bool g_dbg = false;
 void dbgRecord(uvec4 r)
@@ -194,31 +198,62 @@ uint byteAddress(Format f, uint bits)
 
 // A texel word as the current primitive sees it: from the feedback snapshot, from the version of its
 // page that was current when the primitive was queued, or from local memory.
-// The word where page `page` lives for primitives of epoch g_epoch: its first version with
-// epochEnd >= g_epoch, or local memory. Kept for the last page and epoch looked up: bilinear taps
-// and consecutive primitives of a tile nearly always ask again.
-uint g_versionPage = 0xFFFFFFFFu, g_versionEpoch = 0u, g_versionBase = 0u;
-uint versionBaseWord(uint page)
+// The word where page `page` lives for epoch `epoch`: its first version with epochEnd >= epoch, or
+// local memory.
+uint searchVersion(uint page, uint epoch)
 {
-    if (page == g_versionPage && g_epoch == g_versionEpoch)
-        return g_versionBase;
-    uint base = page * 2048u;
     const uint first = versions[pc.versionBase + page * 2u];
     const uint count = versions[pc.versionBase + page * 2u + 1u];
     for (uint i = 0u; i < count; ++i)
     {
         const uint entry = pc.versionBase + 1024u + (first + i) * 2u;
-        if (versions[entry] >= g_epoch)
-        {
-            base = kVersionWords + versions[entry + 1u] * 2048u;
-            break;
-        }
+        if (versions[entry] >= epoch)
+            return kVersionWords + versions[entry + 1u] * 2048u;
     }
+    return page * 2048u;
+}
+
+#ifdef CLUT_PASS
+// Kept for the last page and epoch looked up (consecutive entries of a load nearly always ask again).
+uint g_versionPage = 0xFFFFFFFFu, g_versionEpoch = 0u, g_versionBase = 0u;
+uint versionBaseWord(uint page)
+{
+    if (page == g_versionPage && g_epoch == g_versionEpoch)
+        return g_versionBase;
     g_versionPage = page;
     g_versionEpoch = g_epoch;
+    g_versionBase = searchVersion(page, g_epoch);
+    return g_versionBase;
+}
+#else
+// The word where page `page` lives for the current primitive: from its version list (resolved by the
+// host; pages not listed are read from local memory). Kept for the last page and list looked up:
+// bilinear taps and consecutive primitives of a tile nearly always ask again.
+uint g_versionPage = 0xFFFFFFFFu, g_versionKey = 0u, g_versionBase = 0u;
+uint versionBaseWord(uint page)
+{
+    if (page == g_versionPage && g_versionList == g_versionKey)
+        return g_versionBase;
+    uint base = page * 2048u;
+    const uint head = versions[g_versionList];
+    if ((head & kVersionSearch) != 0u)
+        base = searchVersion(page, versions[g_versionList + 1u]);
+    else
+        for (uint i = 1u; i <= head; ++i)
+        {
+            const uint e = versions[g_versionList + i];
+            if ((e & 0xFFFFu) == page)
+            {
+                base = kVersionWords + (e >> 16u) * 2048u;
+                break;
+            }
+        }
+    g_versionPage = page;
+    g_versionKey = g_versionList;
     g_versionBase = base;
     return base;
 }
+#endif
 
 uint texelWord(uint addr, bool fromSnapshot)
 {
@@ -1035,7 +1070,7 @@ void main()
         g_dbg = g_layer == 0u && pc.dbgX == x && pc.dbgY == y;
         dbgRecord(uvec4(0u, e >> 16u, p.kind, p.state));
         const State st = states[p.state];
-        g_epoch = p.epoch & 0x7FFFFFFFu;
+        g_versionList = p.epoch & 0x7FFFFFFFu;
         g_versioned = (p.epoch & 0x80000000u) != 0u;
         Fragment f;
         if (p.kind == 0u)
