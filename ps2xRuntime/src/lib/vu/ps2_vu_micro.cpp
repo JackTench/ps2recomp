@@ -333,30 +333,44 @@ namespace ps2vu
 
     void Xgkick::progressTo(MicroEnv &env, int64_t c)
     {
+        // One qword every 2 cycles. VU memory cannot change during this call, so the qwords of
+        // the current tag that are due by cycle c are copied at once.
+        const auto copyQwords = [&](uint32_t count)
+        {
+            uint32_t from = (sourceAddress + copiedBytes) % env.dataSize;
+            uint32_t bytes = count * 16u;
+            uint8_t *to = packet + copiedBytes;
+            while (bytes != 0u)
+            {
+                const uint32_t chunk = std::min(bytes, env.dataSize - from);
+                std::memcpy(to, env.data + from, chunk);
+                to += chunk;
+                bytes -= chunk;
+                from = 0u;
+            }
+            copiedBytes += count * 16u;
+        };
         while (active && nextCopyCycle <= c)
         {
-            const int64_t copyCycle = nextCopyCycle;
-            nextCopyCycle += 2;
-            if (copiedBytes > kBufferSize - 16u)
+            if (currentTagEnd != 0u)
             {
-                env.error = true;
-                active = false;
-                return;
+                // Payload of a tag already read: its end is inside the buffer (checked below).
+                const uint64_t due = static_cast<uint64_t>(c - nextCopyCycle) / 2u + 1u;
+                const uint32_t count = static_cast<uint32_t>(std::min<uint64_t>(due, (currentTagEnd - copiedBytes) / 16u));
+                copyQwords(count);
+                nextCopyCycle += 2 * static_cast<int64_t>(count);
             }
-
-            const uint32_t qwordOffset = copiedBytes;
-            const uint32_t firstSource = (sourceAddress + copiedBytes) % env.dataSize;
-            if (firstSource + 16u <= env.dataSize)
-                std::memcpy(packet + copiedBytes, env.data + firstSource, 16u);
             else
             {
-                for (uint32_t i = 0; i < 16u; ++i)
-                    packet[copiedBytes + i] = env.data[(sourceAddress + copiedBytes + i) % env.dataSize];
-            }
-            copiedBytes += 16u;
-
-            if (currentTagEnd == 0u)
-            {
+                nextCopyCycle += 2;
+                if (copiedBytes > kBufferSize - 16u)
+                {
+                    env.error = true;
+                    active = false;
+                    return;
+                }
+                const uint32_t qwordOffset = copiedBytes;
+                copyQwords(1u);
                 uint64_t tagLo = 0;
                 std::memcpy(&tagLo, packet + qwordOffset, sizeof(tagLo));
                 const uint32_t nloop = static_cast<uint32_t>(tagLo & 0x7FFFu);
@@ -385,6 +399,7 @@ namespace ps2vu
                     totalBytes = currentTagEnd;
             }
 
+            const int64_t copyCycle = nextCopyCycle - 2; // cycle of the last qword copied
             if (copiedBytes >= currentTagEnd)
             {
                 if (currentTagEop)
