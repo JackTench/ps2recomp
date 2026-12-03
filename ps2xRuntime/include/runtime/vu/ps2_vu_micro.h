@@ -519,17 +519,36 @@ namespace ps2vu
             dst[3] = src[3];
     }
 
+    // Operands of the value-only FMAC path that still need normalising (the generator leaves a bit
+    // out when it knows the lanes used are already normalised, e.g. earlier FMAC results).
+    enum : uint8_t
+    {
+        NormFs = 1,
+        NormFt = 2,
+        NormAcc = 4,
+        NormAll = 7
+    };
+
+    template <bool NORM>
+    inline __m128 loadNorm(const float *v)
+    {
+        if constexpr (NORM)
+            return norm4(_mm_loadu_ps(v));
+        else
+            return _mm_loadu_ps(v);
+    }
+
     // Computes an FMAC result for every lane in DEST into res (lanes outside DEST untouched).
     // STATUS: compute MAC and status exactly like the interpreter (long double exact result).
     // MAC: compute the MAC flags only (double exact result). Neither: value only.
-    template <FmacOp OP, RhsKind RHS, uint8_t BC, uint8_t DEST, bool MAC, bool STATUS>
+    template <FmacOp OP, RhsKind RHS, uint8_t BC, uint8_t DEST, bool MAC, bool STATUS, uint8_t NORM = NormAll>
     inline void fmac(const VU1State &st, uint8_t fs, uint8_t ft, float res[4], FmacFlags &flags)
     {
         if constexpr (!MAC && !STATUS)
         {
             // Value only: four lanes at once (lanes outside DEST are computed and ignored).
-            const __m128 vs = norm4(_mm_loadu_ps(st.vf[fs]));
-            const __m128 vt = norm4(_mm_loadu_ps(st.vf[ft]));
+            const __m128 vs = loadNorm<(NORM & NormFs) != 0>(st.vf[fs]);
+            const __m128 vt = loadNorm<(NORM & NormFt) != 0>(st.vf[ft]);
             __m128 rhs;
             if constexpr (RHS == RhsBc)
                 rhs = splat<BC>(vt);
@@ -545,9 +564,9 @@ namespace ps2vu
             else if constexpr (OP == OpSub)
                 r = _mm_sub_ps(vs, rhs);
             else if constexpr (OP == OpMadd)
-                r = maddv(norm4(_mm_loadu_ps(st.acc)), vs, rhs);
+                r = maddv(loadNorm<(NORM & NormAcc) != 0>(st.acc), vs, rhs);
             else if constexpr (OP == OpMsub)
-                r = msubv(norm4(_mm_loadu_ps(st.acc)), vs, rhs);
+                r = msubv(loadNorm<(NORM & NormAcc) != 0>(st.acc), vs, rhs);
             else if constexpr (OP == OpMul)
                 r = _mm_mul_ps(vs, rhs);
             else if constexpr (OP == OpMax)
@@ -560,7 +579,7 @@ namespace ps2vu
                 const __m128 l = _mm_shuffle_ps(vs, vs, _MM_SHUFFLE(3, 0, 2, 1));
                 const __m128 rr = _mm_shuffle_ps(vt, vt, _MM_SHUFFLE(3, 1, 0, 2));
                 if constexpr (OP == OpOpmsub)
-                    r = msubv(norm4(_mm_loadu_ps(st.acc)), l, rr);
+                    r = msubv(loadNorm<(NORM & NormAcc) != 0>(st.acc), l, rr);
                 else
                     r = _mm_mul_ps(l, rr);
                 r = _mm_blend_ps(r, _mm_setzero_ps(), 0x8);
@@ -752,7 +771,7 @@ namespace ps2vu
         return static_cast<int32_t>(scaled);
     }
 
-    template <uint32_t SHIFT_KIND>
+    template <uint32_t SHIFT_KIND, bool NORM = true>
     inline void ftoi(const VU1State &st, uint8_t fs, float res[4])
     {
         constexpr float scale = SHIFT_KIND == 0u ? 1.0f : SHIFT_KIND == 1u ? 16.0f : SHIFT_KIND == 2u ? 4096.0f : 32768.0f;
@@ -760,7 +779,7 @@ namespace ps2vu
         {
             // value * scale is exact (or FLT_MAX in round-to-zero); truncate, saturating like the
             // scalar version (cvttps gives INT_MIN for every out-of-range lane).
-            const __m128 v = _mm_mul_ps(norm4(_mm_loadu_ps(st.vf[fs])), _mm_set1_ps(scale));
+            const __m128 v = _mm_mul_ps(loadNorm<NORM>(st.vf[fs]), _mm_set1_ps(scale));
             __m128i i = _mm_cvttps_epi32(v);
             const __m128 tooBig = _mm_cmpge_ps(v, _mm_set1_ps(2147483648.0f));
             i = _mm_blendv_epi8(i, _mm_set1_epi32(std::numeric_limits<int32_t>::max()), _mm_castps_si128(tooBig));
@@ -774,11 +793,12 @@ namespace ps2vu
         }
     }
 
+    template <bool NORM = true>
     inline void absv(const VU1State &st, uint8_t fs, float res[4])
     {
         if constexpr (true)
         {
-            _mm_storeu_ps(res, _mm_and_ps(norm4(_mm_loadu_ps(st.vf[fs])), _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF))));
+            _mm_storeu_ps(res, _mm_and_ps(loadNorm<NORM>(st.vf[fs]), _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF))));
             return;
         }
         for (uint32_t c = 0; c < 4u; ++c)

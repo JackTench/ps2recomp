@@ -167,13 +167,22 @@ namespace
         std::array<ResState, kResCount> r{};
         // Something may be queued in the flag FIFO / Q / P pipeline (a commit is not a no-op).
         bool flagsMay = true, qMay = true, pMay = true;
-        bool operator==(const TimingState &o) const { return r == o.r && flagsMay == o.flagsMay && qMay == o.qMay && pMay == o.pMay; }
+        // Lanes (DEST bit order: x = 8 .. w = 1) known to hold normalised values (no denormal,
+        // Inf or NaN), so FMAC ops can skip normalising them. Not timing, but it follows the same
+        // control flow: a join keeps what every predecessor knows.
+        std::array<uint8_t, 32> vfNorm{};
+        uint8_t accNorm = 0;
+        bool operator==(const TimingState &o) const
+        {
+            return r == o.r && flagsMay == o.flagsMay && qMay == o.qMay && pMay == o.pMay && vfNorm == o.vfNorm && accNorm == o.accNorm;
+        }
 
         static TimingState top()
         {
             TimingState t;
             for (int i = 0; i < kResCount; ++i)
                 t.r[i].v = resTop(i);
+            t.vfNorm[0] = 0xF; // vf0 = (0, 0, 0, 1) always
             return t;
         }
         void advance(int n)
@@ -213,6 +222,9 @@ namespace
             flagsMay = flagsMay || o.flagsMay;
             qMay = qMay || o.qMay;
             pMay = pMay || o.pMay;
+            for (size_t i = 0; i < vfNorm.size(); ++i)
+                vfNorm[i] &= o.vfNorm[i];
+            accNorm &= o.accNorm;
         }
     };
 
@@ -316,6 +328,7 @@ namespace
         std::string upperCompute(uint32_t pc, const DecodedPair &d, std::string &write, std::string &push, bool &writesVf0);
         std::string lowerCode(uint32_t pc, const DecodedPair &d, int backupReg, std::string &push);
         std::string readyUpdates(const DecodedPair &d);
+        void noteNormalised(const DecodedPair &d);
         std::string emitBranchPair(uint32_t pc, int backupReg);
         std::string emitPlainPair(uint32_t pc);
         std::string gotoPc(uint32_t from, uint32_t pc, const DecodedPair &prev);
@@ -770,9 +783,24 @@ namespace
         {
             const bool status = f.flags && m_statusLive;
             const bool mac = f.flags && (status || m_macAll || m_macLive.count(pc));
+            // Operands whose used lanes are not known to be normalised (value-only path).
+            const std::string op = f.op, rhs = f.rhs;
+            const bool opm = op == "ps2vu::OpOpmsub" || op == "ps2vu::OpOpmula";
+            const uint8_t used = opm ? 0xE : dest;
+            const auto unknown = [](uint8_t have, uint8_t need) { return (have & need) != need; };
+            const uint8_t ftUsed = rhs == "ps2vu::RhsBc" ? laneForComponent(f.bc) : rhs == "ps2vu::RhsVt" ? used : 0;
+            const bool accUsed = op == "ps2vu::OpMadd" || op == "ps2vu::OpMsub" || op == "ps2vu::OpOpmsub";
+            uint32_t norm = 0;
+            if (unknown(m_ts.vfNorm[fs], used))
+                norm |= 1u;
+            if (ftUsed != 0 && unknown(m_ts.vfNorm[ft], ftUsed))
+                norm |= 2u;
+            if (accUsed && unknown(m_ts.accNorm, dest))
+                norm |= 4u;
             o << "        float u[4]; ps2vu::FmacFlags uf; (void)uf;\n";
             o << "        ps2vu::fmac<" << f.op << ", " << f.rhs << ", " << f.bc << ", 0x" << hex(dest, 1) << ", "
-              << (mac ? "true" : "false") << ", " << (status ? "true" : "false") << ">(st, " << int(fs) << ", " << int(ft) << ", u, uf);\n";
+              << (mac ? "true" : "false") << ", " << (status ? "true" : "false") << ", " << norm << ">(st, " << int(fs) << ", " << int(ft)
+              << ", u, uf);\n";
             if (f.toAcc)
                 write = "        ps2vu::writeLanes<0x" + hex(dest, 1) + ">(st.acc, u);\n";
             else if (fd != 0)
@@ -800,10 +828,12 @@ namespace
             if (sp <= 0x13)
                 o << "        ps2vu::itof<" << int(sp & 3) << ">(st, " << int(fs) << ", u);\n";
             else
-                o << "        ps2vu::ftoi<" << int(sp & 3) << ">(st, " << int(fs) << ", u);\n";
+                o << "        ps2vu::ftoi<" << int(sp & 3) << ", " << ((m_ts.vfNorm[fs] & dest) != dest ? "true" : "false") << ">(st, "
+                  << int(fs) << ", u);\n";
         }
         else if (sp == 0x1D)
-            o << "        float u[4];\n        ps2vu::absv(st, " << int(fs) << ", u);\n";
+            o << "        float u[4];\n        ps2vu::absv<" << ((m_ts.vfNorm[fs] & dest) != dest ? "true" : "false") << ">(st, " << int(fs)
+              << ", u);\n";
         else if (sp == 0x1F)
         {
             o << "        wc = ((wc << 6) | (ps2vu::clipFlags(st, " << int(fs) << ", " << int(ft) << ") & 0x3Fu)) & 0xFFFFFFu;\n";
@@ -1099,6 +1129,42 @@ namespace
         return "";
     }
 
+    // What the pair leaves normalised: FMAC, ITOF and ABS results are; anything a lower op writes
+    // (loads, moves, MFIR, ...) and FTOI results are not known to be.
+    void Generator::noteNormalised(const DecodedPair &d)
+    {
+        const VfAccess lw = d.lowerUsage.vfWrite;
+        if (lw.reg != 0 && d.suppressedLowerVf != lw.reg)
+        {
+            // MOVE / MR32 copy bits, so they carry what is known about the source (as it was
+            // before this pair: the upper result is written afterwards).
+            uint8_t known = 0;
+            if (!d.iBit && lowerOp(d.lower) == 0x40 && (d.lower & 0x3Fu) >= 0x3Cu)
+            {
+                const uint8_t sp = specialOp(d.lower);
+                const uint8_t src = m_ts.vfNorm[fieldFs(d.lower)];
+                if (sp == 0x30) // MOVE
+                    known = src;
+                else if (sp == 0x31) // MR32: x <- y, y <- z, z <- w, w <- x
+                    known = static_cast<uint8_t>(((src << 1) & 0xEu) | ((src >> 3) & 1u));
+            }
+            m_ts.vfNorm[lw.reg] = static_cast<uint8_t>((m_ts.vfNorm[lw.reg] & ~lw.lanes) | (known & lw.lanes));
+        }
+        const VfAccess uw = d.upperUsage.vfWrite;
+        if (uw.reg != 0)
+        {
+            FmacInfo f;
+            const uint8_t sp = specialOp(d.upper);
+            const bool special = (d.upper & 0x3Fu) >= 0x3Cu;
+            const bool normalised = fmacInfo(d.upper, f) || (special && ((sp >= 0x10 && sp <= 0x13) || sp == 0x1D));
+            if (normalised)
+                m_ts.vfNorm[uw.reg] |= uw.lanes;
+            else
+                m_ts.vfNorm[uw.reg] &= static_cast<uint8_t>(~uw.lanes);
+        }
+        m_ts.accNorm |= d.upperUsage.accWrite;
+    }
+
     std::string disasmComment(const DecodedPair &d)
     {
         std::ostringstream o;
@@ -1143,6 +1209,7 @@ namespace
             o << "        st.vf[0][0] = 0.0f; st.vf[0][1] = 0.0f; st.vf[0][2] = 0.0f; st.vf[0][3] = 1.0f;\n";
         o << upperPush << lowerPush;
         o << readyUpdates(d);
+        noteNormalised(d);
         if ((upperPush + lowerPush).find("pp.pushFlags(") != std::string::npos)
         {
             writeRes(kResFlags, kFmacLatency);
